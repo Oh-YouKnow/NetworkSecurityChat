@@ -1,0 +1,12 @@
+{
+    "alice": {
+        "user_id": "c2eeaae5-d3c6-4b2e-af77-2cdaaf52a782",
+        "username": "Alice",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Ttqy6v7MMsqJ64W9PB+\nl5UAWjkcaPDfvR+faFFUMb3/Oa+9IKa1P/GtEpJ0V9mcXML9n427V+NGRwuy//Tn\n2lWx6M5rAOlmAYnoBwi8hAn6I4RiOM9MBNOEc4Lpfl/02knNnzTsG9BdOpD132LV\nUgD6eC7rwKXmhyYL4AAaqGeBRNErJBZc6lDQjX5o6IC6gK3KmBo7UYyigz3re8HQ\nh7fzYXZVy0mnUiY53Cq9ACqCxu3mcdOGP4mSb10xmyZZVJvh5VGbhjJKfOgP6pPe\nvB3IjYzPRNGMgnsiVbbu3PZg3MFE3f+xY0MsHNDfJw8mTXCO9qcfIZY8WzbzegZX\nYQIDAQAB\n-----END PUBLIC KEY-----\n"
+    },
+    "bob": {
+        "user_id": "07b7c206-8a23-4531-8ed7-6e95c4304d0d",
+        "username": "Bob",
+        "public_key": "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsvo5UMHBxIwlTNVJPcd0\neaSWP8KUhAr8E403TcbsAUYhH1yDhzGJCNgcQRcTMuBDDR9IsHwCfhRlKmnX0RoD\nLM+MU51CjH4ok5KRYMlXXxnFFjs2WnLQijAZ8ZvNbJd5S5wy+C/2lN+NFl6k0M1L\nef+T/RSByy5+7ylojBHuVPFi9DcRy0y9C0ktj1qHxafLBiMic6M5GUdBJLfE32tu\n14Dox8Mrg9ghuAdGlz380jzuZksE9dYl/oYzvDCSmHWntyU/6PyqaIG5199aNZzR\nsM/LaKY3jkwgnlAhEFr0kQUk/o6AIyds1IinCR6/6/01ssSLfyZVDXtq3AWH776E\n1QIDAQAB\n-----END PUBLIC KEY-----\n"
+    }
+}

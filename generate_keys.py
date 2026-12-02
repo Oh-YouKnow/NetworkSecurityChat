@@ -5,7 +5,7 @@ import os
 
 os.makedirs("keys", exist_ok=True)
 
-users = ["Alice", "Bob"]
+users = ["Terminal1", "Terminal2", "Terminal3"]
 
 for username in users:
     private_key = rsa.generate_private_key(
