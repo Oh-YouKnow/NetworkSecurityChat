@@ -4,6 +4,9 @@ import threading
 import uuid
 import base64
 import os
+import queue
+import msvcrt
+import time
 
 from protocol import SecureConnection
 from crypto import (
@@ -12,6 +15,7 @@ from crypto import (
     load_private_key,
     load_public_key,
     serialize_public_key,
+    deserialize_public_key,
     sign,
     verify,
     generate_dh_key_pair,
@@ -171,6 +175,144 @@ def authenticate(connection, username, server_public_key, private_key):
         "AUTH_RESULT", request_id, username
     )
 
+def user_discovery(connection):
+    request_id = str(uuid.uuid4())
+
+    # Request the list of available users.
+    connection.send({
+        "type": "USER_DISCOVERY_REQUEST",
+        "request_id": request_id
+    })
+    response = discovery_responses.get()
+    # Verify that this is the expected response.
+    if response.get("type") != "USER_DISCOVERY_RESULT":
+        raise ValueError("Unexpected user discovery response")
+
+    if response.get("request_id") != request_id:
+        raise ValueError("User discovery response has incorrect Request ID")
+
+    if response.get("status") != "SUCCESS":
+        raise ValueError(
+            f"User discovery failed: {response.get('reason', 'UNKNOWN_ERROR')}"
+        )
+
+    available_users = response.get("users")
+
+    if not isinstance(available_users, list):
+        raise ValueError("Invalid user list received")
+
+    # Validate and display the returned entries.
+    print("\n--- Available Users ---")
+
+    for available_user in available_users:
+        if not isinstance(available_user, dict):
+            raise ValueError("Invalid user entry received")
+
+        username = available_user.get("username")
+        ip_address = available_user.get("ip_address")
+
+        if not isinstance(username, str) or not isinstance(ip_address, str):
+            raise ValueError("Invalid user information received")
+
+        print(f"{username} ({ip_address})")
+
+    if not available_users:
+        print("No other users are currently available.")
+
+    return available_users
+
+def session_request(connection, username):
+    request_id = str(uuid.uuid4())
+
+    connection.send({
+        "type": "SESSION_REQUEST",
+        "username": username,
+        "request_id": request_id
+    })
+
+    print(f"[*] Session request sent to {username}")
+
+    # Wait for the server's response to our request.
+    response = session_results.get()
+
+    if response.get("request_id") != request_id:
+        raise ValueError("Unexpected session request response")
+
+    if response.get("status") != "SUCCESS":
+        print(f"[!] Session request failed: {response.get('reason')}")
+        return
+
+    if response.get("decision") is not True:
+        print(f"[-] {username} rejected your session request.")
+        return
+
+    print(f"[+] {username} accepted your session request.")
+
+    # Wait for the server to provide the session information.
+    session_start = session_starts.get()
+    print("[DEBUG] Alice SESSION_START:", session_start)
+
+    peer_connection = perform_peer_client_handshake(
+        session_start,
+        terminal_private_key
+    )
+
+    chat_session(
+        connection,
+        peer_connection,
+        session_start["peer_username"],
+        session_start["convo_id"]
+    )
+
+def handle_session_request(connection, decision):
+    try:
+        request = incoming_requests.get_nowait()
+    except queue.Empty:
+        print("[!] No pending incoming requests.")
+        return
+
+    if(decision):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+
+        host, port = listener.getsockname()
+
+        print(f"[*] Listening for peer connection on port {port}")
+
+    connection.send({
+        "type": "SESSION_REQUEST_RESPONSE",
+        "decision": decision,
+        "request_id": request["request_id"],
+        "port": port if decision else None
+    })
+
+    print(
+        f"[*] {'Accepted' if decision else 'Rejected'} "
+        f"request from {request['username']}"
+    )
+
+    if not decision:
+        return
+
+    # Wait for the server to confirm that the session is starting.
+    session_start = session_starts.get()
+
+    peer_socket, address = listener.accept()
+    listener.close()
+
+    peer_connection = perform_peer_server_handshake(
+        peer_socket, session_start, terminal_private_key
+    )
+
+    chat_session(
+        connection,
+        peer_connection,
+        session_start["peer_username"],
+        session_start["convo_id"]
+    )
+
 def perform_client_handshake(connection, server_public_key):
     # Generate a fresh DH key pair.
     private_key, public_key = generate_dh_key_pair()
@@ -299,6 +441,358 @@ def perform_client_handshake(connection, server_public_key):
 
     print("[+] Secure client-server session established")
 
+def perform_peer_client_handshake(session_start, own_private_key):
+    peer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    peer_socket.connect((
+        session_start["peer_address"],
+        session_start["peer_port"]
+    ))
+
+    connection = SecureConnection(peer_socket)
+
+    session_id = session_start["convo_id"]
+    peer_username = session_start["peer_username"]
+    peer_public_key = deserialize_public_key(
+        session_start["peer_public_key"]
+    )
+
+    handshake_id = str(uuid.uuid4())
+
+    private_key, public_key = generate_dh_key_pair()
+    client_public_key = serialize_dh_public_key(public_key)
+
+    # Sign our DH initialization to authenticate ourselves to Bob.
+    signed_data = {
+        "type": "PEER_DH_INIT",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "initiator": session_start["username"],
+        "responder": peer_username,
+        "client_public_key": client_public_key
+    }
+
+    connection.send({
+        **signed_data,
+        "signature": base64.b64encode(
+            sign(own_private_key, signed_data)
+        ).decode("ascii")
+    })
+
+    # Receive Bob's DH public key and signature.
+    response = connection.receive()
+
+    if (
+        response.get("type") != "PEER_DH_RESPONSE"
+        or response.get("handshake_id") != handshake_id
+        or response.get("session_id") != session_id
+    ):
+        raise ValueError("Invalid peer DH response")
+
+    server_key_data = response.get("server_public_key")
+
+    response_data = {
+        "type": "PEER_DH_RESPONSE",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "initiator": session_start["username"],
+        "responder": peer_username,
+        "client_public_key": client_public_key,
+        "server_public_key": server_key_data
+    }
+
+    signature = base64.b64decode(
+        response.get("signature", ""),
+        validate=True
+    )
+
+    if not verify(peer_public_key, response_data, signature):
+        raise ValueError("Peer DH signature verification failed")
+
+    # Derive the shared secret and MAC key.
+    peer_dh_public_key = deserialize_dh_public_key(server_key_data)
+
+    shared_secret = derive_shared_secret(private_key, peer_dh_public_key)
+    mac_key = derive_mac_key(shared_secret)
+
+    # Confirm possession of the shared secret.
+    confirmation_data = {
+        "role": "initiator",
+        **response_data
+    }
+
+    connection.send({
+        "type": "PEER_DH_CONFIRM",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "confirmation": base64.b64encode(
+            generate_hmac(mac_key, confirmation_data)
+        ).decode("ascii")
+    })
+
+    # Verify Bob's confirmation.
+    response = connection.receive()
+
+    if (
+        response.get("type") != "PEER_DH_CONFIRM"
+        or response.get("handshake_id") != handshake_id
+        or response.get("session_id") != session_id
+    ):
+        raise ValueError("Invalid peer DH confirmation")
+
+    confirmation_data["role"] = "responder"
+
+    if not verify_hmac(
+        mac_key,
+        confirmation_data,
+        base64.b64decode(response.get("confirmation", ""), validate=True)
+    ):
+        raise ValueError("Peer DH confirmation failed")
+
+    connection.establish_session(shared_secret, mac_key, session_id)
+
+    print(f"[+] Secure session established with {peer_username}")
+
+    return connection
+
+def perform_peer_server_handshake(peer_socket, session_start, own_private_key):
+    connection = SecureConnection(peer_socket)
+
+    session_id = session_start["convo_id"]
+    peer_username = session_start["peer_username"]
+    peer_public_key = deserialize_public_key(
+        session_start["peer_public_key"]
+    )
+
+    # Receive Alice's DH initialization.
+    request = connection.receive()
+    #print("[DEBUG] Bob received:", request)
+    #print("[DEBUG] Expected session ID:", session_id)
+
+    if (
+        request.get("type") != "PEER_DH_INIT"
+        or request.get("session_id") != session_id
+    ):
+        raise ValueError("Invalid peer DH initialization")
+
+    handshake_id = request.get("handshake_id")
+    client_key_data = request.get("client_public_key")
+
+    if not isinstance(handshake_id, str) or not isinstance(client_key_data, str):
+        raise ValueError("Invalid peer DH parameters")
+
+    # Verify Alice's identity.
+    signed_data = {
+        "type": "PEER_DH_INIT",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "initiator": peer_username,
+        "responder": session_start["username"],
+        "client_public_key": client_key_data
+    }
+
+    signature = base64.b64decode(
+        request.get("signature", ""),
+        validate=True
+    )
+
+    if not verify(peer_public_key, signed_data, signature):
+        raise ValueError("Peer identity verification failed")
+
+    # Generate Bob's DH key pair.
+    private_key, public_key = generate_dh_key_pair()
+    server_public_key = serialize_dh_public_key(public_key)
+
+    response_data = {
+        "type": "PEER_DH_RESPONSE",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "initiator": peer_username,
+        "responder": session_start["username"],
+        "client_public_key": client_key_data,
+        "server_public_key": server_public_key
+    }
+
+    connection.send({
+        **response_data,
+        "signature": base64.b64encode(
+            sign(own_private_key, response_data)
+        ).decode("ascii")
+    })
+
+    # Derive the shared secret and MAC key.
+    client_dh_public_key = deserialize_dh_public_key(client_key_data)
+
+    shared_secret = derive_shared_secret(private_key, client_dh_public_key)
+    mac_key = derive_mac_key(shared_secret)
+
+    # Verify Alice's confirmation.
+    confirmation_data = {
+        "role": "initiator",
+        **response_data
+    }
+
+    confirmation = connection.receive()
+
+    if (
+        confirmation.get("type") != "PEER_DH_CONFIRM"
+        or confirmation.get("handshake_id") != handshake_id
+        or confirmation.get("session_id") != session_id
+    ):
+        raise ValueError("Invalid peer DH confirmation")
+
+    if not verify_hmac(
+        mac_key,
+        confirmation_data,
+        base64.b64decode(
+            confirmation.get("confirmation", ""),
+            validate=True
+        )
+    ):
+        raise ValueError("Peer DH confirmation failed")
+
+    # Confirm possession of the shared secret to Alice.
+    confirmation_data["role"] = "responder"
+
+    connection.send({
+        "type": "PEER_DH_CONFIRM",
+        "handshake_id": handshake_id,
+        "session_id": session_id,
+        "confirmation": base64.b64encode(
+            generate_hmac(mac_key, confirmation_data)
+        ).decode("ascii")
+    })
+
+    connection.establish_session(shared_secret, mac_key, session_id)
+
+    print(f"[+] Secure session established with {peer_username}")
+
+    return connection
+
+
+def chat_session(server_connection, connection, peer_username, convo_id):
+    stop_event = threading.Event()
+
+    def receive_messages():
+        try:
+            while not stop_event.is_set():
+                message = connection.receive()
+
+                if message.get("type") == "CHAT_MESSAGE":
+                    print(f"\n[{peer_username}]: {message['message']}")
+
+                    connection.send({
+                        "type": "MESSAGE_ACK",
+                        "acknowledged_sequence": message["sequence"]
+                    })
+
+                elif message.get("type") == "MESSAGE_ACK":
+                    print(
+                        f"\n[+] Message {message['acknowledged_sequence']} acknowledged"
+                    )
+
+        except (ConnectionError, OSError, ValueError) as e:
+            if not stop_event.is_set():
+                print(f"\n[!] Chat connection ended: {e}")
+                stop_event.set()
+
+    receiver = threading.Thread(
+        target=receive_messages,
+        daemon=True
+    )
+    receiver.start()
+
+    input_buffer = ""
+    waiting_for_end = False
+
+    print(f"[*] Chatting with {peer_username}. Type /leave to leave.")
+
+    try:
+        while not stop_event.is_set():
+            # Check for server notifications without blocking.
+            try:
+                response = chat_end_responses.get_nowait()
+
+                if response.get("convo_id") == convo_id:
+                    if response.get("type") == "CHAT_ENDED":
+                        print("\n[*] Chat ended.")
+                        break
+
+                    elif response.get("type") == "END_CHAT_RESULT":
+                        print("\n[!] Server rejected the end-chat request.")
+                        waiting_for_end = False
+
+            except queue.Empty:
+                pass
+
+            if stop_event.is_set():
+                break
+
+            # Check for keyboard input without blocking.
+            if msvcrt.kbhit():
+                char = msvcrt.getwch()
+
+                if char in ("\r", "\n"):
+                    print()
+                    message = input_buffer
+                    input_buffer = ""
+
+                    if not message:
+                        continue
+
+                    if message in ("/leave", "/quit"):
+                        if not waiting_for_end:
+                            request_id = str(uuid.uuid4())
+
+                            server_connection.send({
+                                "type": "END_CHAT_REQUEST",
+                                "convo_id": convo_id,
+                                "request_id": request_id
+                            })
+
+                            waiting_for_end = True
+                            print("[*] Waiting for the server to end the chat...")
+
+                        continue
+
+                    if not waiting_for_end:
+                        connection.send({
+                            "type": "CHAT_MESSAGE",
+                            "message": message
+                        })
+
+                    continue
+
+                elif char == "\b":
+                    if input_buffer:
+                        input_buffer = input_buffer[:-1]
+                        print("\b \b", end="", flush=True)
+
+                elif char in ("\x00", "\xe0"):
+                    # Ignore special keys.
+                    msvcrt.getwch()
+
+                else:
+                    input_buffer += char
+                    print(char, end="", flush=True)
+
+            else:
+                time.sleep(0.05)
+
+    except (ConnectionError, OSError):
+        pass
+
+    finally:
+        stop_event.set()
+
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+        print("[*] Chat session ended")
+
+
+
 def input_thread(connection):
     try:
         while True:
@@ -307,7 +801,23 @@ def input_thread(connection):
             if text.lower() == "/quit":
                 connection.send({"type": "DISCONNECT"})
                 break
+            elif text.lower() == "/users":
 
+                user_discovery(connection)
+
+                continue
+            elif text.lower().startswith("/request "):
+                username = text[9:].strip()
+
+                if username:
+                    session_request(connection, username)
+                else:
+                    print("[!] Specify a username")
+            elif text.lower() == "/accept":
+                handle_session_request(connection, True)
+
+            elif text.lower() == "/reject":
+                handle_session_request(connection, False)
             if not text:
                 continue
 
@@ -323,17 +833,40 @@ def input_thread(connection):
         connection.close()
 
 
-def output_thread(connection):
+def output_thread(connection): #sorts the incoming messages to the other protocols so nothing gets missed / backed up
     try:
         while True:
             message = connection.receive()
-            print(f"\n[Server] {message}")
+            if message.get("type") == "USER_DISCOVERY_RESULT":
+                discovery_responses.put(message)
+            elif message.get("type") == "INCOMING_SESSION_REQUEST":
+                incoming_requests.put(message)
+                print(f"\n[*] {message.get('username')} wants to " f"start a conversation.")
+                print("[*] Use /accept or /reject to respond to the next request.")
+            elif message.get("type") == "SESSION_START":
+                session_starts.put(message)
+            elif message.get("type") == "SESSION_REQUEST_RESULT":
+                session_results.put(message)
+            elif message.get("type") in ("CHAT_ENDED", "END_CHAT_RESULT"):
+                chat_end_responses.put(message)
+
+            else:
+                print(f"\n[Server] {message}")
 
     except ConnectionError:
         print("\n[!] Disconnected from server")
 
+discovery_responses = queue.Queue()
+incoming_requests = queue.Queue()
+session_results = queue.Queue()
+session_starts = queue.Queue()
+peer_messages = queue.Queue()
+chat_end_responses = queue.Queue()
+
+terminal_private_key, terminal_public_key = "", ""
 
 def main():
+    global terminal_private_key, terminal_public_key
     connection = None
     
     print("1. Register")
@@ -377,9 +910,13 @@ def main():
         #setup session key
         perform_client_handshake(connection, server_public_key)
 
-        print(f"    Username: {result['username']}")
-        print(f"    UserID:   {result['user_id']}")
-        print("Type /quit to disconnect")
+        print("/quit to disconnect")
+        print("/users to get a list of active users")
+        print("/request [username] to send a chat request")
+
+
+
+
 
         receiver = threading.Thread(
             target=output_thread,

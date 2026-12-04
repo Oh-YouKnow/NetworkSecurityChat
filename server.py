@@ -7,6 +7,7 @@ import uuid
 import secrets
 import base64
 
+
 from protocol import SecureConnection
 from crypto import (
     load_private_key,
@@ -37,6 +38,9 @@ authenticated_users = {}
 active_addresses = {}
 users_in_sessions = set()
 
+pending_session_requests = {}
+active_sessions = {}
+
 connections_lock = threading.Lock()
 all_connections = set()
 
@@ -60,7 +64,6 @@ def save_users():
 
     os.replace(temporary_file, USER_FILE)
 
-
 def valid_username(username):
     return (
         isinstance(username, str)
@@ -68,7 +71,6 @@ def valid_username(username):
         and username == username.strip()
         and not any(ord(char) < 32 for char in username)
     )
-
 
 def send_result(connection, result_type, status, request_id, username=None, user_id=None, reason=None):
     result = {
@@ -92,13 +94,11 @@ def send_result(connection, result_type, status, request_id, username=None, user
         "signature": base64.b64encode(signature).decode("ascii")
     })
 
-
 def receive_signature(response):
     try:
         return base64.b64decode(response.get("signature", ""), validate=True)
     except Exception:
         return None
-
 
 def register(connection, request, address):
     username = request.get("username")
@@ -170,7 +170,6 @@ def register(connection, request, address):
 
     print(f"[+] Registered {username} (UserID: {user_id})")
     return username
-
 
 def authenticate(connection, request, address):
     username = request.get("username")
@@ -351,7 +350,6 @@ def perform_server_handshake(connection):
     return session_id
 
 def user_discovery(connection, request):
-    user_id = request.get("user_id")
     request_id = request.get("request_id")
 
     # Identify the user associated with this connection.
@@ -361,37 +359,20 @@ def user_discovery(connection, request):
     if authenticated_user_id is None:
         raise ValueError("Authentication required")
 
-    if user_id != authenticated_user_id:
-        raise ValueError("UserID does not match authenticated connection")
-
     if not isinstance(request_id, str) or not request_id:
         raise ValueError("Invalid Request ID")
 
-    # Find the user's registered public key.
+    # Find the requesting user's registered account.
     with users_lock:
         user = next(
-            (u for u in users.values() if u["user_id"] == user_id),
+            (u for u in users.values() if u["user_id"] == authenticated_user_id),
             None
         )
 
-    if user is None:
-        raise ValueError("Unknown UserID")
+        if user is None:
+            raise ValueError("Unknown UserID")
 
-    public_key = deserialize_public_key(user["public_key"])
-    signature = receive_signature(request)
-
-    # Verify the signed request.
-    signed_data = {
-        "user_id": user_id,
-        "timestamp": request["timestamp"],
-        "request_id": request_id
-    }
-
-    if signature is None or not verify(public_key, signed_data, signature):
-        raise ValueError("Invalid discovery request signature")
-
-    # Collect available users.
-    with users_lock:
+        # Collect available users.
         available_users = []
 
         for username_key, client_connection in active_clients.items():
@@ -413,22 +394,254 @@ def user_discovery(connection, request):
                 "ip_address": active_addresses.get(username_key)
             })
 
-    # Create and sign the response.
+    # Send the result. SecureConnection handles protection automatically.
     result = {
         "type": "USER_DISCOVERY_RESULT",
         "status": "SUCCESS",
-        "users": available_users,
-        "request_id": request_id
+        "request_id": request_id,
+        "users": available_users
     }
 
-    signature = sign(server_private_key, result)
+    connection.send(result)
 
-    connection.send({
-        **result,
-        "signature": base64.b64encode(signature).decode("ascii")
+    print(
+        f"[+] Sent user discovery list to "
+        f"{user['username']} ({len(available_users)} users)"
+    )
+
+def session_request(connection, request):
+    request_id = request.get("request_id")
+    target_username = request.get("username")
+
+    with users_lock:
+        requester_user_id = authenticated_users.get(connection)
+
+    if requester_user_id is None:
+        raise ValueError("Authentication required")
+
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("Invalid Request ID")
+
+    if not valid_username(target_username):
+        connection.send({
+            "type": "SESSION_REQUEST_RESULT",
+            "status": "FAILURE",
+            "request_id": request_id,
+            "reason": "INVALID_USERNAME"
+        })
+        return
+
+    target_key = target_username.casefold()
+
+    with users_lock:
+        requester = next(
+            (u for u in users.values()
+             if u["user_id"] == requester_user_id),
+            None
+        )
+
+        if requester is None:
+            raise ValueError("Unknown UserID")
+
+        requester_key = requester["username"].casefold()
+
+        if requester_key == target_key:
+            failure_reason = "CANNOT_REQUEST_SELF"
+        elif target_key not in users or target_key not in active_clients:
+            failure_reason = "USER_NOT_AVAILABLE"
+        elif requester_key in users_in_sessions or target_key in users_in_sessions:
+            failure_reason = "USER_IN_SESSION"
+        else:
+            failure_reason = None
+
+        if failure_reason is None:
+            recipient_connection = active_clients[target_key]
+            bob_request_id = str(uuid.uuid4())
+
+            pending_session_requests[bob_request_id] = {
+                "alice_request_id": request_id,
+                "requester": connection,
+                "recipient": recipient_connection
+            }
+
+    if failure_reason:
+        connection.send({
+            "type": "SESSION_REQUEST_RESULT",
+            "status": "FAILURE",
+            "request_id": request_id,
+            "reason": failure_reason
+        })
+        return
+
+    try:
+        recipient_connection.send({
+            "type": "INCOMING_SESSION_REQUEST",
+            "username": requester["username"],
+            "request_id": bob_request_id
+        })
+    except (ConnectionError, OSError):
+        with users_lock:
+            pending_session_requests.pop(bob_request_id, None)
+
+        connection.send({
+            "type": "SESSION_REQUEST_RESULT",
+            "status": "FAILURE",
+            "request_id": request_id,
+            "reason": "USER_NOT_AVAILABLE"
+        })
+        return
+
+    print(f"[+] {requester['username']} requested a session with {target_username}")
+
+def session_request_response(connection, request):
+    bob_request_id = request.get("request_id")
+    decision = request.get("decision")
+
+    peer_port = request.get("port") if decision else None
+
+    if decision and (
+        not isinstance(peer_port, int)
+        or not 1 <= peer_port <= 65535
+    ):
+        raise ValueError("Invalid listening port")
+
+    if not isinstance(bob_request_id, str) or not isinstance(decision, bool):
+        raise ValueError("Invalid session request response")
+
+    with users_lock:
+        pending = pending_session_requests.pop(bob_request_id, None)
+
+        if pending is None or pending["recipient"] is not connection:
+            raise ValueError("Invalid or expired session request")
+
+        alice_connection = pending["requester"]
+        
+
+        if decision:
+            alice_id = authenticated_users.get(alice_connection)
+            bob_id = authenticated_users.get(connection)
+
+            alice = next((u for u in users.values() if u["user_id"] == alice_id), None)
+            bob = next((u for u in users.values() if u["user_id"] == bob_id), None)
+
+            if (
+                alice is None or bob is None
+                or alice_connection not in authenticated_users
+                or connection not in authenticated_users
+                or alice["username"].casefold() in users_in_sessions
+                or bob["username"].casefold() in users_in_sessions
+            ):
+                decision = None
+            else:
+                users_in_sessions.update({
+                    alice["username"].casefold(),
+                    bob["username"].casefold()
+                })
+
+    # Tell Alice Bob's decision.
+    alice_connection.send({
+        "type": "SESSION_REQUEST_RESULT",
+        "status": "SUCCESS" if decision is not None else "FAILURE",
+        "request_id": pending["alice_request_id"],
+        "decision": decision if decision is not None else None
     })
 
-    print(f"[+] Sent user discovery list to {user['username']} ({len(available_users)} users)")
+    if decision is None or not decision:
+        return
+
+    # Tell both clients to begin their DH exchange.
+    convo_id = str(uuid.uuid4())
+
+    with users_lock:
+        active_sessions[convo_id] = {
+            "users": {
+                alice["username"].casefold(),
+                bob["username"].casefold()
+            },
+            "connections": {
+                alice["username"].casefold(): alice_connection,
+                bob["username"].casefold(): connection
+            }
+        }
+
+    alice_message = {
+    "type": "SESSION_START",
+    "convo_id": convo_id,
+    "username": alice["username"],
+    "peer_username": bob["username"],
+    "peer_public_key": bob["public_key"],
+    "peer_address": active_addresses[bob["username"].casefold()],
+    "peer_port": peer_port
+    }
+
+    bob_message = {
+        "type": "SESSION_START",
+        "convo_id": convo_id,
+        "username": bob["username"],
+        "peer_username": alice["username"],
+        "peer_public_key": alice["public_key"]
+    }
+    alice_connection.send(alice_message)
+    connection.send(bob_message)
+
+def end_chat(connection, request):
+    convo_id = request.get("convo_id")
+    request_id = request.get("request_id")
+
+    if (
+        not isinstance(convo_id, str)
+        or not isinstance(request_id, str)
+        or not request_id
+    ):
+        raise ValueError("Invalid end chat request")
+
+    with users_lock:
+        user_id = authenticated_users.get(connection)
+
+        user = next(
+            (u for u in users.values() if u["user_id"] == user_id),
+            None
+        )
+
+        session = active_sessions.get(convo_id)
+
+        if (
+            user is None
+            or session is None
+            or user["username"].casefold() not in session["users"]
+            or session["connections"].get(
+                user["username"].casefold()
+            ) is not connection
+        ):
+            valid = False
+        else:
+            valid = True
+
+            # Remove the conversation and free both participants.
+            active_sessions.pop(convo_id)
+            users_in_sessions.difference_update(session["users"])
+
+    if not valid:
+        connection.send({
+            "type": "END_CHAT_RESULT",
+            "status": "FAILURE",
+            "convo_id": convo_id,
+            "request_id": request_id
+        })
+        return
+
+    # Notify both participants that the conversation has ended.
+    for participant_connection in session["connections"].values():
+        try:
+            participant_connection.send({
+                "type": "CHAT_ENDED",
+                "convo_id": convo_id,
+                "request_id": request_id
+            })
+        except (ConnectionError, OSError):
+            pass
+
+    print(f"[-] Chat ended: {convo_id}")
 
 
 def handle_client(connection, address):
@@ -441,17 +654,9 @@ def handle_client(connection, address):
 
         if request_type == "REGISTRATION_REQUEST":
             username = register(connection, request, address)
-            print("[DEBUG] Authenticated users:", authenticated_users)
-            print("[DEBUG] Active addresses:", active_addresses)
 
         elif request_type == "AUTH_REQUEST":
             username = authenticate(connection, request, address)
-            print("[DEBUG] Authenticated users:", authenticated_users)
-            print("[DEBUG] Active addresses:", active_addresses)
-
-        elif request_type == "USER_DISCOVERY_REQUEST":
-            pass
-
         else:
             raise ValueError("Unknown request type")
 
@@ -462,14 +667,19 @@ def handle_client(connection, address):
 
         while True:
             message = connection.receive()
+            print(f"[DEBUG] Server received message: {message.get('type')}")
 
-            if message.get("type") == "CHAT_MESSAGE":
-                print(f"<{username}>: {message.get('text')}")
+            if message.get("type") == "USER_DISCOVERY_REQUEST":
+                user_discovery(connection, message)
 
-                connection.send({
-                    "type": "MESSAGE_RECEIVED",
-                    "status": "SUCCESS"
-                })
+            elif message.get("type") == "SESSION_REQUEST":
+                session_request(connection, message)
+
+            elif message.get("type") == "SESSION_REQUEST_RESPONSE":
+                session_request_response(connection, message)
+
+            elif message.get("type") == "END_CHAT_REQUEST":
+                end_chat(connection, message)
 
             elif message.get("type") == "DISCONNECT":
                 break
@@ -495,7 +705,6 @@ def handle_client(connection, address):
 
         connection.close()
         print(f"[-] Disconnected: {address}")
-
 
 def start_server():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

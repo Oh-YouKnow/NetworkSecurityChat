@@ -3,6 +3,8 @@ import socket
 import json
 import time
 import base64
+import threading
+
 
 from crypto import (
     encrypt_message,
@@ -25,6 +27,8 @@ class SecureConnection:
         self.receive_sequence = 0
 
         self.timestamp_window = 60
+
+        self.send_lock = threading.Lock()
 
     def establish_session(self, session_key, mac_key, session_id):
         self.session_key = session_key
@@ -49,43 +53,44 @@ class SecureConnection:
         self.receive_sequence += 1
 
     def send(self, message):
-        if self.closed:
-            raise ConnectionError("Connection is closed")
+        with self.send_lock:
+            if self.closed:
+                raise ConnectionError("Connection is closed")
 
-        message = message.copy()
-        message.setdefault("timestamp", time.time())
+            message = message.copy()
+            message.setdefault("timestamp", time.time())
 
-        if self.session_key is not None:
-            sequence = self.get_next_send_sequence()
+            if self.session_key is not None:
+                sequence = self.get_next_send_sequence()
 
-            message["sequence"] = sequence
-            message["session_id"] = self.session_id
+                message["sequence"] = sequence
+                message["session_id"] = self.session_id
 
-            plaintext = json.dumps(
-                message, sort_keys=True, separators=(",", ":")
-            ).encode("utf-8")
+                plaintext = json.dumps(
+                    message, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
 
-            ciphertext = encrypt_message(
-                self.session_key, sequence, plaintext
-            )
+                ciphertext = encrypt_message(
+                    self.session_key, sequence, plaintext
+                )
 
-            protected_message = {
-                "type": "PROTECTED_MESSAGE",
-                "sequence": sequence,
-                "session_id": self.session_id,
-                "ciphertext": base64.b64encode(ciphertext).decode("ascii")
-            }
+                protected_message = {
+                    "type": "PROTECTED_MESSAGE",
+                    "sequence": sequence,
+                    "session_id": self.session_id,
+                    "ciphertext": base64.b64encode(ciphertext).decode("ascii")
+                }
 
-            protected_message["mac"] = base64.b64encode(
-                generate_hmac(self.mac_key, protected_message)
-            ).decode("ascii")
+                protected_message["mac"] = base64.b64encode(
+                    generate_hmac(self.mac_key, protected_message)
+                ).decode("ascii")
 
-            data = json.dumps(protected_message).encode("utf-8") + b"\n"
+                data = json.dumps(protected_message).encode("utf-8") + b"\n"
 
-        else:
-            data = json.dumps(message).encode("utf-8") + b"\n"
+            else:
+                data = json.dumps(message).encode("utf-8") + b"\n"
 
-        self.sock.sendall(data)
+            self.sock.sendall(data)
 
     def receive(self):
         if self.closed:
