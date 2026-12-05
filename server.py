@@ -89,6 +89,7 @@ def send_result(connection, result_type, status, request_id, username=None, user
         result["reason"] = reason
     signature = sign(server_private_key, result)
 
+
     connection.send({
         **result,
         "signature": base64.b64encode(signature).decode("ascii")
@@ -226,6 +227,8 @@ def authenticate(connection, request, address):
         active_clients[username_key] = connection
         active_addresses[username_key] = address[0]
         authenticated_users[connection] = user_id
+
+        connection.set_peer_endpoint(address[0], None)
 
     send_result(connection, "AUTH_RESULT", "SUCCESS", request_id,
                 username=username, user_id=user_id)
@@ -581,6 +584,7 @@ def session_request_response(connection, request):
         "peer_username": alice["username"],
         "peer_public_key": alice["public_key"]
     }
+
     alice_connection.send(alice_message)
     connection.send(bob_message)
 
@@ -643,6 +647,107 @@ def end_chat(connection, request):
 
     print(f"[-] Chat ended: {convo_id}")
 
+def migrate_server(connection, request, address):
+    username = request.get("username")
+    request_id = request.get("request_id")
+    old_session_id = request.get("old_session_id")
+
+    if not isinstance(username, str) or not isinstance(request_id, str):
+        raise ValueError("Invalid migration request")
+
+    username_key = username.casefold()
+
+    # Find the existing authenticated connection.
+    old_connection = active_clients.get(username_key)
+    user_id = authenticated_users.get(old_connection)
+
+    if (
+        old_connection is None
+        or user_id is None
+        or old_connection.session_key is None
+        or old_connection.session_id != old_session_id
+    ):
+        raise ValueError("No matching authenticated connection")
+
+    user = users.get(username_key)
+
+    if user is None:
+        raise ValueError("User does not exist")
+
+    public_key = deserialize_public_key(user["public_key"])
+
+    # Send the migration challenge.
+    nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+
+    connection.send({
+        "type": "MIGRATE_SERVER_CHALLENGE",
+        "request_id": request_id,
+        "nonce": nonce
+    })
+
+    # Receive the client's proof.
+    proof = connection.receive()
+
+    if (
+        proof.get("type") != "MIGRATE_SERVER_PROOF"
+        or proof.get("request_id") != request_id
+    ):
+        raise ValueError("Invalid migration proof")
+
+    signature = base64.b64decode(proof["signature"], validate=True)
+
+    challenge_data = {
+        "type": "MIGRATE_SERVER_PROOF",
+        "username": username,
+        "request_id": request_id,
+        "old_session_id": old_session_id,
+        "nonce": nonce
+    }
+
+    if not verify(public_key, challenge_data, signature):
+        raise ValueError("Invalid migration signature")
+
+    # Establish a fresh client-server DH session.
+    perform_server_handshake(connection)
+
+    # Ensure the original connection hasn't changed.
+    if active_clients.get(username_key) is not old_connection:
+        raise ValueError("Original connection changed during migration")
+
+    # Transfer authentication to the new connection.
+    active_clients[username_key] = connection
+    authenticated_users[connection] = user_id
+    authenticated_users.pop(old_connection, None)
+    active_addresses[username_key] = address[0]
+
+    for pending in pending_session_requests.values():
+        if pending["requester"] is old_connection:
+            pending["requester"] = connection
+
+        if pending["recipient"] is old_connection:
+            pending["recipient"] = connection
+
+    # Update active conversations.
+    for session in active_sessions.values():
+        for session_username, session_connection in session["connections"].items():
+            if session_connection is old_connection:
+                session["connections"][session_username] = connection
+
+    # Close the old connection.
+    old_connection.close()
+
+    # Confirm migration.
+    send_result(
+        connection,
+        "MIGRATE_SERVER_RESULT",
+        "SUCCESS",
+        request_id,
+        username=username
+    )
+
+    print(f"[+] {username} migrated server connection to {address[0]}")
+
+    return username
 
 def handle_client(connection, address):
     username = None
@@ -651,19 +756,26 @@ def handle_client(connection, address):
     try:
         request = connection.receive()
         request_type = request.get("type")
+        if request_type == "MIGRATE_SERVER_REQUEST":
+            username = migrate_server(connection, request, address)
 
-        if request_type == "REGISTRATION_REQUEST":
-            username = register(connection, request, address)
-
-        elif request_type == "AUTH_REQUEST":
-            username = authenticate(connection, request, address)
         else:
-            raise ValueError("Unknown request type")
+            if request_type == "REGISTRATION_REQUEST":
+                username = register(connection, request, address)
+
+            elif request_type == "AUTH_REQUEST":
+                username = authenticate(connection, request, address)
+
+            else:
+                raise ValueError("Unknown request type")
+
+            if username is None:
+                return
+
+            perform_server_handshake(connection)
 
         if username is None:
             return
-        
-        perform_server_handshake(connection)
 
         while True:
             message = connection.receive()

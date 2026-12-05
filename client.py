@@ -78,7 +78,7 @@ def verify_server_result(server_public_key, result, expected_type, request_id, u
     except Exception:
         raise ValueError("Invalid server signature encoding")
 
-    signed_result = {key: value for key, value in result.items() if key not in ("signature", "timestamp")}
+    signed_result = {key: value for key, value in result.items() if key not in ("signature", "timestamp", "sequence", "session_id")}
 
     if not verify(server_public_key, signed_result, signature):
         raise ValueError("Server signature verification failed")
@@ -257,12 +257,7 @@ def session_request(connection, username):
         terminal_private_key
     )
 
-    chat_session(
-        connection,
-        peer_connection,
-        session_start["peer_username"],
-        session_start["convo_id"]
-    )
+    chat_session(connection, peer_connection, session_start)
 
 def handle_session_request(connection, decision):
     try:
@@ -306,12 +301,7 @@ def handle_session_request(connection, decision):
         peer_socket, session_start, terminal_private_key
     )
 
-    chat_session(
-        connection,
-        peer_connection,
-        session_start["peer_username"],
-        session_start["convo_id"]
-    )
+    chat_session(connection, peer_connection, session_start)    
 
 def perform_client_handshake(connection, server_public_key):
     # Generate a fresh DH key pair.
@@ -443,6 +433,7 @@ def perform_client_handshake(connection, server_public_key):
 
 def perform_peer_client_handshake(session_start, own_private_key):
     peer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    peer_socket.bind(("0.0.0.0", 0))
     peer_socket.connect((
         session_start["peer_address"],
         session_start["peer_port"]
@@ -668,32 +659,125 @@ def perform_peer_server_handshake(peer_socket, session_start, own_private_key):
 
     return connection
 
-
-def chat_session(server_connection, connection, peer_username, convo_id):
+def chat_session(server_connection, connection, session_start):
+    peer_username = session_start["peer_username"]
+    convo_id = session_start["convo_id"]
     stop_event = threading.Event()
 
+    peer_connection = {"connection": connection}
+    pending_listener = None
+    peer_lock = threading.Lock()
+
+    migration_state = {"in_progress": False}
+
     def receive_messages():
+        while not stop_event.is_set():
+            with peer_lock:
+                current_connection = peer_connection["connection"]
+
+            try:
+                message = current_connection.receive()
+
+            except (ConnectionError, OSError, ValueError) as e:
+                # If the connection was replaced, continue with the new one.
+                with peer_lock:
+                    if current_connection is not peer_connection["connection"]:
+                        continue
+
+                if not stop_event.is_set():
+                    print(f"\n[!] Chat connection ended: {e}")
+                    stop_event.set()
+
+                break
+            if message.get("type") == "PEER_MIGRATION_OFFER":
+                if message.get("convo_id") != convo_id:
+                    continue
+
+                print(
+                    f"\n[*] {peer_username} is migrating their connection "
+                    f"to {message['address']}:{message['port']}"
+                )
+
+                migration_session = session_start.copy()
+                migration_session["peer_address"] = message["address"]
+                migration_session["peer_port"] = message["port"]
+
+                new_connection = perform_peer_client_handshake(
+                    migration_session,
+                    terminal_private_key
+                )
+
+                with peer_lock:
+                    old_connection = peer_connection["connection"]
+                    new_connection.risk_monitor = old_connection.risk_monitor
+                    peer_connection["connection"] = new_connection
+
+                new_connection.risk_monitor.migration_succeeded()
+                old_connection.close()
+
+                print("[+] Peer connection migrated successfully.")
+                continue
+            if message.get("type") == "CHAT_MESSAGE":
+                print(f"\n[{peer_username}]: {message['message']}")
+
+                current_connection.send({
+                    "type": "MESSAGE_ACK",
+                    "acknowledged_sequence": message["sequence"]
+                })
+
+            elif message.get("type") == "MESSAGE_ACK":
+                pass
+
+    def initiate_peer_migration():
+        if migration_state["in_progress"]:
+            return
+
+        migration_state["in_progress"] = True
+
+        with peer_lock:
+            old_connection = peer_connection["connection"]
+
         try:
-            while not stop_event.is_set():
-                message = connection.receive()
+            listener = migrate_peer(old_connection, session_start)
 
-                if message.get("type") == "CHAT_MESSAGE":
-                    print(f"\n[{peer_username}]: {message['message']}")
+            def accept_migration():
+                try:
+                    peer_socket, address = listener.accept()
+                    listener.close()
 
-                    connection.send({
-                        "type": "MESSAGE_ACK",
-                        "acknowledged_sequence": message["sequence"]
-                    })
-
-                elif message.get("type") == "MESSAGE_ACK":
-                    print(
-                        f"\n[+] Message {message['acknowledged_sequence']} acknowledged"
+                    new_connection = perform_peer_server_handshake(
+                        peer_socket,
+                        session_start,
+                        terminal_private_key
                     )
 
+                    new_connection.risk_monitor = old_connection.risk_monitor
+
+                    with peer_lock:
+                        peer_connection["connection"] = new_connection
+
+                    new_connection.risk_monitor.migration_succeeded()
+
+                    old_connection.close()
+
+                    print("\n[+] Peer connection migrated successfully.")
+
+                except (ConnectionError, OSError, ValueError) as e:
+                    print(f"\n[!] Peer migration failed: {e}")
+
+                finally:
+                    listener.close()
+                    migration_state["in_progress"] = False
+
+            threading.Thread(
+                target=accept_migration,
+                daemon=True
+            ).start()
+
         except (ConnectionError, OSError, ValueError) as e:
-            if not stop_event.is_set():
-                print(f"\n[!] Chat connection ended: {e}")
-                stop_event.set()
+            print(f"\n[!] Could not initiate peer migration: {e}")
+            migration_state["in_progress"] = False
+
 
     receiver = threading.Thread(
         target=receive_messages,
@@ -726,6 +810,18 @@ def chat_session(server_connection, connection, peer_username, convo_id):
 
             if stop_event.is_set():
                 break
+            
+            with peer_lock:
+                current_connection = peer_connection["connection"]
+
+            if (
+                not migration_state["in_progress"]
+                and current_connection.risk_monitor.should_migrate()
+            ):
+                print("\n[!] Elevated connection risk detected.")
+                print("[*] Initiating automatic peer migration...")
+
+                initiate_peer_migration()
 
             # Check for keyboard input without blocking.
             if msvcrt.kbhit():
@@ -754,11 +850,16 @@ def chat_session(server_connection, connection, peer_username, convo_id):
 
                         continue
 
+                    if message == "/migrate":
+                        initiate_peer_migration()
+                        continue
+
                     if not waiting_for_end:
-                        connection.send({
-                            "type": "CHAT_MESSAGE",
-                            "message": message
-                        })
+                        with peer_lock:
+                            peer_connection["connection"].send({
+                                "type": "CHAT_MESSAGE",
+                                "message": message
+                            })
 
                     continue
 
@@ -784,44 +885,249 @@ def chat_session(server_connection, connection, peer_username, convo_id):
     finally:
         stop_event.set()
 
-        try:
-            connection.close()
-        except OSError:
-            pass
+        with peer_lock:
+            peer_connection["connection"].close()
 
         print("[*] Chat session ended")
 
+def migrate_server(connection, username, server_public_key):
+    if connection.session_key is None or not hasattr(connection, "session_id"):
+        raise ValueError("No established server session to migrate")
 
+    new_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    new_connection = None
 
-def input_thread(connection):
+    try:
+        # Bind to a new local port before connecting.
+        new_socket.bind(("0.0.0.0", 0))
+        new_socket.connect((HOST, PORT))
+        new_connection = SecureConnection(new_socket)
+
+        new_endpoint = new_socket.getsockname()
+        print(f"[*] Connecting from new endpoint: {new_endpoint[0]}:{new_endpoint[1]}")
+
+        request_id = str(uuid.uuid4())
+
+        # Request migration of the existing server connection.
+        new_connection.send({
+            "type": "MIGRATE_SERVER_REQUEST",
+            "username": username,
+            "request_id": request_id,
+            "old_session_id": connection.session_id
+        })
+
+        # Receive the server's challenge.
+        challenge = new_connection.receive()
+
+        if (
+            challenge.get("type") != "MIGRATE_SERVER_CHALLENGE"
+            or challenge.get("request_id") != request_id
+        ):
+            raise ValueError("Invalid migration challenge")
+
+        nonce = challenge.get("nonce")
+
+        if not isinstance(nonce, str) or not nonce:
+            raise ValueError("Invalid migration nonce")
+
+        # Sign the challenge to prove ownership of the account.
+        challenge_data = {
+            "type": "MIGRATE_SERVER_PROOF",
+            "username": username,
+            "request_id": request_id,
+            "old_session_id": connection.session_id,
+            "nonce": nonce
+        }
+
+        signature = sign(terminal_private_key, challenge_data)
+
+        new_connection.send({
+            "type": "MIGRATE_SERVER_PROOF",
+            "request_id": request_id,
+            "signature": base64.b64encode(signature).decode("ascii")
+        })
+
+        # Establish a fresh client-server DH session.
+        perform_client_handshake(new_connection, server_public_key)
+
+        # Verify the server's migration confirmation.
+        result = new_connection.receive()
+
+        verify_server_result(
+            server_public_key,
+            result,
+            "MIGRATE_SERVER_RESULT",
+            request_id,
+            username
+        )
+
+        print("[+] Server connection migrated successfully")
+        print(f"[+] New local port: {new_endpoint[1]}")
+
+        return new_connection
+
+    except Exception:
+        if new_connection is not None:
+            new_connection.close()
+        else:
+            new_socket.close()
+
+        raise
+
+def migrate_peer(connection, session_start):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    try:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+
+        # Keep the same IP, but advertise the new listening port.
+        address = connection.sock.getsockname()[0]
+        port = listener.getsockname()[1]
+
+        migration_id = str(uuid.uuid4())
+
+        connection.send({
+            "type": "PEER_MIGRATION_OFFER",
+            "convo_id": session_start["convo_id"],
+            "migration_id": migration_id,
+            "address": address,
+            "port": port
+        })
+
+        print(f"[*] Migration offer sent. Listening on {address}:{port}")
+
+        return listener
+
+    except Exception:
+        listener.close()
+        raise
+
+def input_thread(connection, username, server_public_key):
+    connection_state = {"connection": connection}
+    connection_lock = threading.Lock()
+    migration_lock = threading.Lock()
+    migration_state = {"in_progress": False}
+    stop_event = threading.Event()
+
+    def initiate_server_migration():
+        with migration_lock:
+            if migration_state["in_progress"] or stop_event.is_set():
+                return
+
+            migration_state["in_progress"] = True
+
+        def migration_worker():
+            with connection_lock:
+                old_connection = connection_state["connection"]
+
+            try:
+                new_connection = migrate_server(
+                    old_connection,
+                    username,
+                    server_public_key
+                )
+
+                if stop_event.is_set():
+                    new_connection.close()
+                    return
+
+                new_connection.risk_monitor = old_connection.risk_monitor
+
+                with connection_lock:
+                    if connection_state["connection"] is not old_connection:
+                        new_connection.close()
+                        return
+
+                    connection_state["connection"] = new_connection
+
+                new_connection.risk_monitor.migration_succeeded()
+                old_connection.close()
+
+                threading.Thread(
+                    target=output_thread,
+                    args=(new_connection,),
+                    daemon=True
+                ).start()
+
+                print("[+] Server connection switched successfully.")
+
+            except Exception as e:
+                print(f"[!] Server migration failed: {e}")
+
+            finally:
+                with migration_lock:
+                    migration_state["in_progress"] = False
+
+        threading.Thread(
+            target=migration_worker,
+            daemon=True
+        ).start()
+
+    def monitor_server_connection():
+        while not stop_event.is_set():
+            with connection_lock:
+                current_connection = connection_state["connection"]
+
+            with migration_lock:
+                migrating = migration_state["in_progress"]
+
+            if (
+                not migrating
+                and current_connection.risk_monitor.should_migrate()
+            ):
+                print("\n[!] Elevated server connection risk detected.")
+                print("[*] Initiating automatic server migration...")
+                initiate_server_migration()
+
+            time.sleep(0.5)
+
+    threading.Thread(
+        target=monitor_server_connection,
+        daemon=True
+    ).start()
+
     try:
         while True:
             text = input()
 
+            with connection_lock:
+                current_connection = connection_state["connection"]
+
             if text.lower() == "/quit":
-                connection.send({"type": "DISCONNECT"})
-                break
+                current_connection.send({"type": "DISCONNECT"})
+                return current_connection
+
             elif text.lower() == "/users":
-
-                user_discovery(connection)
-
+                user_discovery(current_connection)
                 continue
-            elif text.lower().startswith("/request "):
-                username = text[9:].strip()
 
-                if username:
-                    session_request(connection, username)
+            elif text.lower().startswith("/request "):
+                peer_username = text[9:].strip()
+
+                if peer_username:
+                    session_request(current_connection, peer_username)
                 else:
                     print("[!] Specify a username")
+
             elif text.lower() == "/accept":
-                handle_session_request(connection, True)
+                handle_session_request(current_connection, True)
 
             elif text.lower() == "/reject":
-                handle_session_request(connection, False)
+                handle_session_request(current_connection, False)
+
+            elif text.lower() == "/migrate":
+                initiate_server_migration()
+                continue
+
             if not text:
                 continue
 
-            connection.send({
+            with connection_lock:
+                current_connection = connection_state["connection"]
+
+            current_connection.send({
                 "type": "CHAT_MESSAGE",
                 "text": text
             })
@@ -830,12 +1136,14 @@ def input_thread(connection):
         pass
 
     finally:
-        connection.close()
+        stop_event.set()
 
+        with connection_lock:
+            connection_state["connection"].close()
 
 def output_thread(connection): #sorts the incoming messages to the other protocols so nothing gets missed / backed up
-    try:
-        while True:
+    while not connection.closed:
+        try:
             message = connection.receive()
             if message.get("type") == "USER_DISCOVERY_RESULT":
                 discovery_responses.put(message)
@@ -853,8 +1161,8 @@ def output_thread(connection): #sorts the incoming messages to the other protoco
             else:
                 print(f"\n[Server] {message}")
 
-    except ConnectionError:
-        print("\n[!] Disconnected from server")
+        except ConnectionError:
+            print("\n[!] Disconnected from server")
 
 discovery_responses = queue.Queue()
 incoming_requests = queue.Queue()
@@ -862,6 +1170,8 @@ session_results = queue.Queue()
 session_starts = queue.Queue()
 peer_messages = queue.Queue()
 chat_end_responses = queue.Queue()
+
+
 
 terminal_private_key, terminal_public_key = "", ""
 
@@ -913,7 +1223,7 @@ def main():
         print("/quit to disconnect")
         print("/users to get a list of active users")
         print("/request [username] to send a chat request")
-
+        print("/migrate to migrate ports")
 
 
 
@@ -925,7 +1235,7 @@ def main():
         
         receiver.start()
 
-        input_thread(connection)
+        connection = input_thread(connection, username, server_public_key)
     except KeyboardInterrupt:
         print("\nClosing client...")
 

@@ -6,6 +6,8 @@ import base64
 import threading
 
 
+
+
 from crypto import (
     encrypt_message,
     decrypt_message,
@@ -13,6 +15,9 @@ from crypto import (
     verify_hmac
 )
 
+from risk import RiskMonitor, RISK_WEIGHTS
+class InvalidMessageError(Exception):
+    pass
 
 class SecureConnection:
     def __init__(self, sock):
@@ -28,7 +33,16 @@ class SecureConnection:
 
         self.timestamp_window = 60
 
+        self.peer_endpoint = None
+        self.pending_endpoint = None
+        self.migration_counter = 0
+        self.pending_migration_counter = None
+
         self.send_lock = threading.Lock()
+
+        self.risk_monitor = RiskMonitor(
+            weights=RISK_WEIGHTS
+        )
 
     def establish_session(self, session_key, mac_key, session_id):
         self.session_key = session_key
@@ -91,79 +105,142 @@ class SecureConnection:
                 data = json.dumps(message).encode("utf-8") + b"\n"
 
             self.sock.sendall(data)
+    
 
     def receive(self):
         if self.closed:
             raise ConnectionError("Connection is closed")
 
-        while b"\n" not in self.buffer:
-            chunk = self.sock.recv(4096)
+        while True:
+            while b"\n" not in self.buffer:
+                chunk = self.sock.recv(4096)
 
-            if not chunk:
-                self.close()
-                raise ConnectionError("Connection closed by peer")
+                if not chunk:
+                    self.close()
+                    raise ConnectionError("Connection closed by peer")
 
-            self.buffer += chunk
+                self.buffer += chunk
 
-        line, self.buffer = self.buffer.split(b"\n", 1)
-        message = json.loads(line.decode("utf-8"))
-
-        if self.session_key is not None:
-            if message.get("type") != "PROTECTED_MESSAGE":
-                raise ValueError("Unprotected message received during secure session")
-
-            sequence = message.get("sequence")
-
-            if sequence != self.receive_sequence:
-                raise ValueError("Invalid sequence number")
-
-            if message.get("session_id") != self.session_id:
-                raise ValueError("Invalid session ID")
-
-            received_mac = message.get("mac")
-
-            authenticated_data = {
-                key: value
-                for key, value in message.items()
-                if key != "mac"
-            }
+            line, self.buffer = self.buffer.split(b"\n", 1)
 
             try:
-                received_mac = base64.b64decode(received_mac, validate=True)
-                ciphertext = base64.b64decode(message.get("ciphertext", ""), validate=True)
-            except Exception:
-                raise ValueError("Invalid protected message encoding")
+                message = json.loads(line.decode("utf-8"))
 
-            if not verify_hmac(self.mac_key, authenticated_data, received_mac):
-                raise ValueError("Message HMAC verification failed")
+                if not isinstance(message, dict):
+                    raise InvalidMessageError("Invalid message format")
 
-            plaintext = decrypt_message(self.session_key, sequence, ciphertext)
+                if self.session_key is not None:
+                    if message.get("type") != "PROTECTED_MESSAGE":
+                        self.risk_monitor.record_event("MALFORMED_MESSAGE")
+                        raise InvalidMessageError(
+                            "Unprotected message received during secure session"
+                        )
 
-            message = json.loads(plaintext.decode("utf-8"))
+                    sequence = message.get("sequence")
 
-            timestamp = message.get("timestamp")
+                    received_mac = message.get("mac")
+                    encoded_ciphertext = message.get("ciphertext")
 
-            if (
-                not isinstance(timestamp, (int, float))
-                or isinstance(timestamp, bool)
-                or abs(time.time() - timestamp) > self.timestamp_window
-            ):
-                raise ValueError("Message has an invalid or expired timestamp")
+                    if (
+                        not isinstance(sequence, int)
+                        or isinstance(sequence, bool)
+                        or not isinstance(received_mac, str)
+                        or not isinstance(encoded_ciphertext, str)
+                    ):
+                        self.risk_monitor.record_event("MALFORMED_MESSAGE")
+                        raise InvalidMessageError(
+                            "Invalid protected message fields"
+                        )
 
-            self.validate_receive_sequence(sequence)
+                    authenticated_data = {
+                        key: value
+                        for key, value in message.items()
+                        if key != "mac"
+                    }
 
-            return message
+                    try:
+                        received_mac = base64.b64decode(
+                            received_mac, validate=True
+                        )
+                        ciphertext = base64.b64decode(
+                            encoded_ciphertext, validate=True
+                        )
+                    except (ValueError, TypeError):
+                        self.risk_monitor.record_event("MALFORMED_MESSAGE")
+                        raise InvalidMessageError(
+                            "Invalid protected message encoding"
+                        )
 
-        timestamp = message.get("timestamp")
+                    if not verify_hmac(
+                        self.mac_key, authenticated_data, received_mac
+                    ):
+                        self.risk_monitor.record_event("INVALID_MAC")
+                        raise InvalidMessageError(
+                            "Message HMAC verification failed"
+                        )
 
-        if (
-            not isinstance(timestamp, (int, float))
-            or isinstance(timestamp, bool)
-            or abs(time.time() - timestamp) > self.timestamp_window
-        ):
-            raise ValueError("Message has an invalid or expired timestamp")
+                    if message.get("session_id") != self.session_id:
+                        self.risk_monitor.record_event("INVALID_SESSION_ID")
+                        raise InvalidMessageError("Invalid session ID")
 
-        return message
+                    if sequence != self.receive_sequence:
+                        self.risk_monitor.record_event("STALE_MESSAGE")
+                        raise InvalidMessageError("Invalid sequence number")
+
+                    try:
+                        plaintext = decrypt_message(
+                            self.session_key, sequence, ciphertext
+                        )
+
+                        message = json.loads(plaintext.decode("utf-8"))
+
+                        if not isinstance(message, dict):
+                            raise ValueError("Decrypted message is not an object")
+
+                    except (ValueError, TypeError, UnicodeDecodeError):
+                        self.risk_monitor.record_event("MALFORMED_MESSAGE")
+                        raise InvalidMessageError(
+                            "Invalid encrypted message contents"
+                        )
+
+                    timestamp = message.get("timestamp")
+
+                    if (
+                        not isinstance(timestamp, (int, float))
+                        or isinstance(timestamp, bool)
+                        or abs(time.time() - timestamp) > self.timestamp_window
+                    ):
+                        self.risk_monitor.record_event("STALE_MESSAGE")
+                        raise InvalidMessageError(
+                            "Message has an invalid or expired timestamp"
+                        )
+
+                    self.validate_receive_sequence(sequence)
+
+                    return message
+
+                timestamp = message.get("timestamp")
+
+                if (
+                    not isinstance(timestamp, (int, float))
+                    or isinstance(timestamp, bool)
+                    or abs(time.time() - timestamp) > self.timestamp_window
+                ):
+                    raise InvalidMessageError(
+                        "Message has an invalid or expired timestamp"
+                    )
+
+                return message
+
+            except InvalidMessageError as e:
+                print(f"[!] Rejected message: {e}")
+                continue
+
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                self.risk_monitor.record_event("MALFORMED_MESSAGE")
+                print("[!] Rejected malformed message.")
+                continue
+
 
     def close(self):
         if not self.closed:
@@ -178,3 +255,44 @@ class SecureConnection:
                 pass
 
             self.sock.close()
+
+    def set_peer_endpoint(self, address, port):
+        self.peer_endpoint = {
+            "address": address,
+            "port": port
+        }
+
+    def set_pending_endpoint(self, address, port, migration_counter):
+        self.pending_endpoint = {
+            "address": address,
+            "port": port
+        }
+        self.pending_migration_counter = migration_counter
+
+    def commit_pending_endpoint(self):
+        if self.pending_endpoint is None:
+            raise ValueError("No pending endpoint migration")
+
+        self.peer_endpoint = self.pending_endpoint
+        self.migration_counter = self.pending_migration_counter
+
+        self.pending_endpoint = None
+        self.pending_migration_counter = None
+
+    def cancel_pending_endpoint(self):
+        self.pending_endpoint = None
+        self.pending_migration_counter = None
+
+    def replace_socket(self, new_sock):
+        old_sock = self.sock
+
+        self.sock = new_sock
+        self.buffer = b""
+        self.closed = False
+
+        try:
+            old_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+        old_sock.close()
