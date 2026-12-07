@@ -20,7 +20,7 @@ class RiskMonitor:
         risk_threshold=10,
         cooldown_threshold=20,
         cooldown_period=120,
-        test_migration_delay=10
+        test_migration_delay=None
     ):
         self.weights = weights
         self.risk_window = risk_window
@@ -41,6 +41,7 @@ class RiskMonitor:
         self.test_migration_triggered = False
 
     def record_event(self, event_type):
+        print("bad message recieved")
         if event_type not in self.weights:
             return
 

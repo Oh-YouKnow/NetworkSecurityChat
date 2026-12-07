@@ -31,6 +31,7 @@ from crypto import (
 HOST = "127.0.0.1"
 PORT = 9009
 KEY_DIR = "keys"
+ALICE_PEER_PORT = 9010
 
 import os
 from crypto import load_private_key, load_public_key
@@ -60,7 +61,7 @@ def load_terminal_keys():
         public_key = load_public_key(public_path)
 
         print(f"Using Terminal {terminal_number}.")
-        return private_key, public_key
+        return private_key, public_key, terminal_number
 
 
 def verify_server_result(server_public_key, result, expected_type, request_id, username):
@@ -250,7 +251,6 @@ def session_request(connection, username):
 
     # Wait for the server to provide the session information.
     session_start = session_starts.get()
-    print("[DEBUG] Alice SESSION_START:", session_start)
 
     peer_connection = perform_peer_client_handshake(
         session_start,
@@ -269,7 +269,8 @@ def handle_session_request(connection, decision):
     if(decision):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", 0))
+        peer_port = getattr(connection, "peer_listen_port", 0)
+        listener.bind(("0.0.0.0", peer_port))
         listener.listen(1)
 
         host, port = listener.getsockname()
@@ -295,6 +296,7 @@ def handle_session_request(connection, decision):
     session_start = session_starts.get()
 
     peer_socket, address = listener.accept()
+    print(f"[!] Incoming connection from {address}")
     listener.close()
 
     peer_connection = perform_peer_server_handshake(
@@ -662,16 +664,55 @@ def perform_peer_server_handshake(peer_socket, session_start, own_private_key):
 def chat_session(server_connection, connection, session_start):
     peer_username = session_start["peer_username"]
     convo_id = session_start["convo_id"]
+
     stop_event = threading.Event()
 
     peer_connection = {"connection": connection}
-    pending_listener = None
     peer_lock = threading.Lock()
 
+    migration_inbox = queue.Queue()
     migration_state = {"in_progress": False}
+    migration_lock = threading.Lock()
+    seen_migrations = set()
+
+    migration_message_types = {
+        "MIGRATION_READY",
+        "MIGRATION_DH_INIT",
+        "MIGRATION_DH_RESPONSE",
+        "MIGRATION_DH_CONFIRM",
+        "MIGRATION_DH_ACK"
+    }
+
+    def claim_migration():
+        with migration_lock:
+            if migration_state["in_progress"]:
+                return False
+
+            migration_state["in_progress"] = True
+            return True
+
+    def release_migration():
+        with migration_lock:
+            migration_state["in_progress"] = False
+
+    def install_migrated_connection(old_connection, new_connection):
+        with peer_lock:
+            if peer_connection["connection"] is not old_connection:
+                new_connection.close()
+                return False
+
+            new_connection.risk_monitor = old_connection.risk_monitor
+            peer_connection["connection"] = new_connection
+
+        new_connection.risk_monitor.migration_succeeded()
+        old_connection.close()
+
+        print("\n[+] Peer connection migrated successfully.")
+        return True
 
     def receive_messages():
         while not stop_event.is_set():
+
             with peer_lock:
                 current_connection = peer_connection["connection"]
 
@@ -679,7 +720,6 @@ def chat_session(server_connection, connection, session_start):
                 message = current_connection.receive()
 
             except (ConnectionError, OSError, ValueError) as e:
-                # If the connection was replaced, continue with the new one.
                 with peer_lock:
                     if current_connection is not peer_connection["connection"]:
                         continue
@@ -689,35 +729,89 @@ def chat_session(server_connection, connection, session_start):
                     stop_event.set()
 
                 break
-            if message.get("type") == "PEER_MIGRATION_OFFER":
+
+            message_type = message.get("type")
+
+            # Route migration protocol messages to the migration worker.
+            if message_type in migration_message_types:
+                migration_inbox.put(message)
+                continue
+
+            # A migration offer starts the responder side of migration.
+            if message_type == "PEER_MIGRATION_OFFER":
+
                 if message.get("convo_id") != convo_id:
                     continue
 
-                print(
-                    f"\n[*] {peer_username} is migrating their connection "
-                    f"to {message['address']}:{message['port']}"
-                )
+                migration_id = message.get("migration_id")
+                address = message.get("address")
+                port = message.get("port")
 
-                migration_session = session_start.copy()
-                migration_session["peer_address"] = message["address"]
-                migration_session["peer_port"] = message["port"]
+                if (
+                    not isinstance(migration_id, str)
+                    or not migration_id
+                    or not isinstance(address, str)
+                    or not address
+                    or type(port) is not int
+                    or not 1 <= port <= 65535
+                ):
+                    print("\n[!] Invalid migration offer.")
+                    continue
 
-                new_connection = perform_peer_client_handshake(
-                    migration_session,
-                    terminal_private_key
-                )
+                if migration_id in seen_migrations:
+                    print("\n[!] Duplicate migration offer ignored.")
+                    continue
 
-                with peer_lock:
-                    old_connection = peer_connection["connection"]
-                    new_connection.risk_monitor = old_connection.risk_monitor
-                    peer_connection["connection"] = new_connection
+                seen_migrations.add(migration_id)
 
-                new_connection.risk_monitor.migration_succeeded()
-                old_connection.close()
+                if not claim_migration():
+                    print("\n[!] Another migration is already in progress.")
+                    continue
 
-                print("[+] Peer connection migrated successfully.")
+                print(f"\n[*] {peer_username} is migrating their connection.")
+
+                def respond_to_migration(
+                    old_connection,
+                    migration_id,
+                    address,
+                    port
+                ):
+                    try:
+                        new_connection = perform_peer_migration_responder(
+                            old_connection,
+                            session_start,
+                            migration_id,
+                            address,
+                            port,
+                            migration_inbox,
+                            terminal_private_key
+                        )
+
+                        install_migrated_connection(
+                            old_connection,
+                            new_connection
+                        )
+
+                    except Exception as e:
+                        print(f"\n[!] Peer migration failed: {e}")
+
+                    finally:
+                        release_migration()
+
+                threading.Thread(
+                    target=respond_to_migration,
+                    args=(
+                        current_connection,
+                        migration_id,
+                        address,
+                        port
+                    ),
+                    daemon=True
+                ).start()
+
                 continue
-            if message.get("type") == "CHAT_MESSAGE":
+
+            if message_type == "CHAT_MESSAGE":
                 print(f"\n[{peer_username}]: {message['message']}")
 
                 current_connection.send({
@@ -725,59 +819,70 @@ def chat_session(server_connection, connection, session_start):
                     "acknowledged_sequence": message["sequence"]
                 })
 
-            elif message.get("type") == "MESSAGE_ACK":
+            elif message_type == "MESSAGE_ACK":
                 pass
 
     def initiate_peer_migration():
-        if migration_state["in_progress"]:
+        if not claim_migration():
+            print("[!] A migration is already in progress.")
             return
-
-        migration_state["in_progress"] = True
 
         with peer_lock:
             old_connection = peer_connection["connection"]
 
-        try:
-            listener = migrate_peer(old_connection, session_start)
+        def migration_worker():
+            listener = None
+            new_connection = None
 
-            def accept_migration():
-                try:
-                    peer_socket, address = listener.accept()
+            try:
+                listener, migration_id = migrate_peer(
+                    old_connection,
+                    session_start
+                )
+
+                seen_migrations.add(migration_id)
+
+                # Accept the peer's replacement TCP connection.
+                peer_socket, address = listener.accept()
+
+                print("\n[*] Peer connected to replacement endpoint.")
+
+                new_connection = SecureConnection(peer_socket)
+
+                # Perform the new DH exchange over the OLD connection.
+                new_connection = perform_peer_migration_initiator(
+                    old_connection,
+                    new_connection,
+                    session_start,
+                    migration_id,
+                    migration_inbox,
+                    terminal_private_key
+                )
+
+                install_migrated_connection(
+                    old_connection,
+                    new_connection
+                )
+
+            except Exception as e:
+                print(f"\n[!] Peer migration failed: {e}")
+
+                if new_connection is not None:
+                    try:
+                        new_connection.close()
+                    except Exception:
+                        pass
+
+            finally:
+                if listener is not None:
                     listener.close()
 
-                    new_connection = perform_peer_server_handshake(
-                        peer_socket,
-                        session_start,
-                        terminal_private_key
-                    )
+                release_migration()
 
-                    new_connection.risk_monitor = old_connection.risk_monitor
-
-                    with peer_lock:
-                        peer_connection["connection"] = new_connection
-
-                    new_connection.risk_monitor.migration_succeeded()
-
-                    old_connection.close()
-
-                    print("\n[+] Peer connection migrated successfully.")
-
-                except (ConnectionError, OSError, ValueError) as e:
-                    print(f"\n[!] Peer migration failed: {e}")
-
-                finally:
-                    listener.close()
-                    migration_state["in_progress"] = False
-
-            threading.Thread(
-                target=accept_migration,
-                daemon=True
-            ).start()
-
-        except (ConnectionError, OSError, ValueError) as e:
-            print(f"\n[!] Could not initiate peer migration: {e}")
-            migration_state["in_progress"] = False
-
+        threading.Thread(
+            target=migration_worker,
+            daemon=True
+        ).start()
 
     receiver = threading.Thread(
         target=receive_messages,
@@ -792,7 +897,7 @@ def chat_session(server_connection, connection, session_start):
 
     try:
         while not stop_event.is_set():
-            # Check for server notifications without blocking.
+
             try:
                 response = chat_end_responses.get_nowait()
 
@@ -810,7 +915,7 @@ def chat_session(server_connection, connection, session_start):
 
             if stop_event.is_set():
                 break
-            
+
             with peer_lock:
                 current_connection = peer_connection["connection"]
 
@@ -823,12 +928,12 @@ def chat_session(server_connection, connection, session_start):
 
                 initiate_peer_migration()
 
-            # Check for keyboard input without blocking.
             if msvcrt.kbhit():
                 char = msvcrt.getwch()
 
                 if char in ("\r", "\n"):
                     print()
+
                     message = input_buffer
                     input_buffer = ""
 
@@ -855,11 +960,14 @@ def chat_session(server_connection, connection, session_start):
                         continue
 
                     if not waiting_for_end:
-                        with peer_lock:
-                            peer_connection["connection"].send({
-                                "type": "CHAT_MESSAGE",
-                                "message": message
-                            })
+                        if migration_state["in_progress"]:
+                            print("[!] Please wait for migration to finish.")
+                        else:
+                            with peer_lock:
+                                peer_connection["connection"].send({
+                                    "type": "CHAT_MESSAGE",
+                                    "message": message
+                                })
 
                     continue
 
@@ -869,7 +977,6 @@ def chat_session(server_connection, connection, session_start):
                         print("\b \b", end="", flush=True)
 
                 elif char in ("\x00", "\xe0"):
-                    # Ignore special keys.
                     msvcrt.getwch()
 
                 else:
@@ -890,88 +997,110 @@ def chat_session(server_connection, connection, session_start):
 
         print("[*] Chat session ended")
 
-def migrate_server(connection, username, server_public_key):
-    if connection.session_key is None or not hasattr(connection, "session_id"):
-        raise ValueError("No established server session to migrate")
-
-    new_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    new_connection = None
-
+def wait_for_server_migration_message(expected_type, timeout=30):
     try:
-        # Bind to a new local port before connecting.
-        new_socket.bind(("0.0.0.0", 0))
-        new_socket.connect((HOST, PORT))
-        new_connection = SecureConnection(new_socket)
+        message = migration_messages.get(timeout=timeout)
+    except queue.Empty:
+        raise TimeoutError(f"Timed out waiting for {expected_type}")
 
-        new_endpoint = new_socket.getsockname()
-        print(f"[*] Connecting from new endpoint: {new_endpoint[0]}:{new_endpoint[1]}")
-
-        request_id = str(uuid.uuid4())
-
-        # Request migration of the existing server connection.
-        new_connection.send({
-            "type": "MIGRATE_SERVER_REQUEST",
-            "username": username,
-            "request_id": request_id,
-            "old_session_id": connection.session_id
-        })
-
-        # Receive the server's challenge.
-        challenge = new_connection.receive()
-
-        if (
-            challenge.get("type") != "MIGRATE_SERVER_CHALLENGE"
-            or challenge.get("request_id") != request_id
-        ):
-            raise ValueError("Invalid migration challenge")
-
-        nonce = challenge.get("nonce")
-
-        if not isinstance(nonce, str) or not nonce:
-            raise ValueError("Invalid migration nonce")
-
-        # Sign the challenge to prove ownership of the account.
-        challenge_data = {
-            "type": "MIGRATE_SERVER_PROOF",
-            "username": username,
-            "request_id": request_id,
-            "old_session_id": connection.session_id,
-            "nonce": nonce
-        }
-
-        signature = sign(terminal_private_key, challenge_data)
-
-        new_connection.send({
-            "type": "MIGRATE_SERVER_PROOF",
-            "request_id": request_id,
-            "signature": base64.b64encode(signature).decode("ascii")
-        })
-
-        # Establish a fresh client-server DH session.
-        perform_client_handshake(new_connection, server_public_key)
-
-        # Verify the server's migration confirmation.
-        result = new_connection.receive()
-
-        verify_server_result(
-            server_public_key,
-            result,
-            "MIGRATE_SERVER_RESULT",
-            request_id,
-            username
+    if message.get("type") == "MIGRATE_SERVER_FAILURE":
+        raise ValueError(
+            f"Server migration failed: {message.get('reason')}"
         )
 
-        print("[+] Server connection migrated successfully")
-        print(f"[+] New local port: {new_endpoint[1]}")
+    if message.get("type") != expected_type:
+        raise ValueError(
+            f"Expected {expected_type}, received {message.get('type')}"
+        )
+
+    return message
+
+def migrate_server(connection, username, server_public_key):
+    new_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    new_socket.connect((HOST, PORT))
+    new_connection = SecureConnection(new_socket)
+    new_port = new_socket.getsockname()[1]
+
+    # Clear any messages left over from a previous attempt.
+    while True:
+        try:
+            migration_messages.get_nowait()
+        except queue.Empty:
+            break
+
+    try:
+        # Request migration through the existing secure connection.
+        connection.send({
+            "type": "MIGRATE_SERVER_REQUEST",
+            "new_port": new_port
+        })
+
+        challenge = wait_for_server_migration_message(
+            "MIGRATE_SERVER_CHALLENGE"
+        )
+
+        old_session_id = challenge["old_session_id"]
+
+        # Generate the client's DH key pair.
+        dh_private_key, dh_public_key = generate_dh_key_pair()
+        client_public_key = serialize_dh_public_key(dh_public_key)
+
+        # Send the DH public key over the old secure connection.
+        connection.send({
+            "type": "MIGRATION_DH_INIT",
+            "old_session_id": old_session_id,
+            "client_public_key": client_public_key
+        })
+
+        response = wait_for_server_migration_message(
+            "MIGRATION_DH_RESPONSE"
+        )
+
+        if response.get("old_session_id") != old_session_id:
+            raise ValueError("Migration session ID mismatch")
+
+        # Derive the new session keys.
+        server_dh_public_key = deserialize_dh_public_key(
+            response["server_public_key"]
+        )
+
+        shared_secret = derive_shared_secret(
+            dh_private_key,
+            server_dh_public_key
+        )
+
+        mac_key = derive_mac_key(shared_secret)
+        new_session_id = response["new_session_id"]
+
+        # Install the new session on the previously silent connection.
+        new_connection.establish_session(
+            shared_secret,
+            mac_key,
+            new_session_id
+        )
+
+        # Confirm the new secure connection.
+        new_connection.send({
+            "type": "MIGRATION_CHANNEL_CONFIRM"
+        })
+
+        channel_ack = new_connection.receive()
+
+        if channel_ack.get("type") != "MIGRATION_CHANNEL_ACK":
+            raise ValueError("New server connection was not confirmed")
+
+        result = new_connection.receive()
+
+        if result.get("type") != "MIGRATE_SERVER_RESULT":
+            raise ValueError("Invalid migration result")
+
+        if result.get("status") != "SUCCESS":
+            raise ValueError("Server did not complete migration")
 
         return new_connection
 
     except Exception:
-        if new_connection is not None:
-            new_connection.close()
-        else:
-            new_socket.close()
-
+        new_connection.close()
         raise
 
 def migrate_peer(connection, session_start):
@@ -981,8 +1110,8 @@ def migrate_peer(connection, session_start):
     try:
         listener.bind(("0.0.0.0", 0))
         listener.listen(1)
+        listener.settimeout(30)
 
-        # Keep the same IP, but advertise the new listening port.
         address = connection.sock.getsockname()[0]
         port = listener.getsockname()[1]
 
@@ -996,12 +1125,359 @@ def migrate_peer(connection, session_start):
             "port": port
         })
 
-        print(f"[*] Migration offer sent. Listening on {address}:{port}")
+        print("[*] Encrypted migration offer sent.")
+        print("[*] Waiting for replacement connection.")
 
-        return listener
+        return listener, migration_id
 
     except Exception:
         listener.close()
+        raise
+
+def wait_for_migration_message(migration_inbox, expected_type, migration_id, timeout=30):
+    deadline = time.monotonic() + timeout
+
+    while True:
+        remaining = deadline - time.monotonic()
+
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {expected_type}")
+
+        try:
+            message = migration_inbox.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(f"Timed out waiting for {expected_type}")
+
+        if message.get("migration_id") != migration_id:
+            continue
+
+        if message.get("type") != expected_type:
+            raise ValueError(
+                f"Expected {expected_type}, received {message.get('type')}"
+            )
+
+        return message
+
+def perform_peer_migration_initiator(
+    old_connection,
+    new_connection,
+    session_start,
+    migration_id,
+    migration_inbox,
+    own_private_key
+):
+    session_id = session_start["convo_id"]
+    username = session_start["username"]
+    peer_username = session_start["peer_username"]
+
+    peer_public_key = deserialize_public_key(
+        session_start["peer_public_key"]
+    )
+
+    # Wait for the peer to connect to the replacement endpoint.
+    ready = wait_for_migration_message(
+        migration_inbox,
+        "MIGRATION_READY",
+        migration_id
+    )
+
+    if ready.get("convo_id") != session_id:
+        raise ValueError("Migration conversation mismatch")
+
+    # Generate a fresh DH key pair.
+    private_key, public_key = generate_dh_key_pair()
+    client_public_key = serialize_dh_public_key(public_key)
+
+    # Authenticate our new DH public key using our RSA identity.
+    init_data = {
+        "type": "MIGRATION_DH_INIT",
+        "migration_id": migration_id,
+        "convo_id": session_id,
+        "initiator": username,
+        "responder": peer_username,
+        "client_public_key": client_public_key
+    }
+
+    old_connection.send({
+        **init_data,
+        "signature": base64.b64encode(
+            sign(own_private_key, init_data)
+        ).decode("ascii")
+    })
+
+    # Receive the responder's new DH public key.
+    response = wait_for_migration_message(
+        migration_inbox,
+        "MIGRATION_DH_RESPONSE",
+        migration_id
+    )
+
+    server_public_key_data = response.get("server_public_key")
+
+    response_data = {
+        "type": "MIGRATION_DH_RESPONSE",
+        "migration_id": migration_id,
+        "convo_id": session_id,
+        "initiator": username,
+        "responder": peer_username,
+        "client_public_key": client_public_key,
+        "server_public_key": server_public_key_data
+    }
+
+    if response.get("convo_id") != session_id:
+        raise ValueError("Migration conversation mismatch")
+
+    signature = base64.b64decode(
+        response.get("signature", ""),
+        validate=True
+    )
+
+    if not verify(peer_public_key, response_data, signature):
+        raise ValueError("Migration peer signature verification failed")
+
+    # Derive the new shared secret.
+    peer_dh_public_key = deserialize_dh_public_key(
+        server_public_key_data
+    )
+
+    shared_secret = derive_shared_secret(
+        private_key,
+        peer_dh_public_key
+    )
+
+    mac_key = derive_mac_key(shared_secret)
+
+    # Confirm possession of the new shared secret over the OLD connection.
+    confirmation_data = {
+        "role": "initiator",
+        **response_data
+    }
+
+    old_connection.send({
+        "type": "MIGRATION_DH_CONFIRM",
+        "migration_id": migration_id,
+        "convo_id": session_id,
+        "confirmation": base64.b64encode(
+            generate_hmac(mac_key, confirmation_data)
+        ).decode("ascii")
+    })
+
+    # Verify the responder's confirmation.
+    acknowledgement = wait_for_migration_message(
+        migration_inbox,
+        "MIGRATION_DH_ACK",
+        migration_id
+    )
+
+    if acknowledgement.get("convo_id") != session_id:
+        raise ValueError("Migration conversation mismatch")
+
+    responder_confirmation_data = {
+        "role": "responder",
+        **response_data
+    }
+
+    responder_tag = base64.b64decode(
+        acknowledgement.get("confirmation", ""),
+        validate=True
+    )
+
+    if not verify_hmac(
+        mac_key,
+        responder_confirmation_data,
+        responder_tag
+    ):
+        raise ValueError("Migration DH acknowledgement failed")
+
+    # Install the new keys on the replacement connection.
+    new_connection.establish_session(
+        shared_secret,
+        mac_key,
+        session_id
+    )
+
+    # Prove the replacement TCP connection is usable with the new keys.
+    new_connection.send({
+        "type": "MIGRATION_CHANNEL_CONFIRM",
+        "migration_id": migration_id,
+        "role": "initiator"
+    })
+
+    channel_ack = new_connection.receive()
+
+    if (
+        channel_ack.get("type") != "MIGRATION_CHANNEL_ACK"
+        or channel_ack.get("migration_id") != migration_id
+        or channel_ack.get("role") != "responder"
+    ):
+        raise ValueError("Replacement connection confirmation failed")
+
+    return new_connection
+
+def perform_peer_migration_responder(
+    old_connection,
+    session_start,
+    migration_id,
+    address,
+    port,
+    migration_inbox,
+    own_private_key
+):
+    session_id = session_start["convo_id"]
+    username = session_start["username"]
+    peer_username = session_start["peer_username"]
+
+    peer_public_key = deserialize_public_key(
+        session_start["peer_public_key"]
+    )
+
+    # Connect to the replacement endpoint.
+    peer_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    try:
+        peer_socket.settimeout(15)
+        peer_socket.connect((address, port))
+        peer_socket.settimeout(None)
+
+        new_connection = SecureConnection(peer_socket)
+
+        # Notify the initiator over the OLD encrypted connection.
+        old_connection.send({
+            "type": "MIGRATION_READY",
+            "migration_id": migration_id,
+            "convo_id": session_id
+        })
+
+        # Receive the initiator's new DH public key over the OLD connection.
+        request = wait_for_migration_message(
+            migration_inbox,
+            "MIGRATION_DH_INIT",
+            migration_id
+        )
+
+        client_key_data = request.get("client_public_key")
+
+        init_data = {
+            "type": "MIGRATION_DH_INIT",
+            "migration_id": migration_id,
+            "convo_id": session_id,
+            "initiator": peer_username,
+            "responder": username,
+            "client_public_key": client_key_data
+        }
+
+        if request.get("convo_id") != session_id:
+            raise ValueError("Migration conversation mismatch")
+
+        signature = base64.b64decode(
+            request.get("signature", ""),
+            validate=True
+        )
+
+        if not verify(peer_public_key, init_data, signature):
+            raise ValueError("Migration initiator authentication failed")
+
+        # Generate our fresh DH key pair.
+        private_key, public_key = generate_dh_key_pair()
+        server_public_key_data = serialize_dh_public_key(public_key)
+
+        response_data = {
+            "type": "MIGRATION_DH_RESPONSE",
+            "migration_id": migration_id,
+            "convo_id": session_id,
+            "initiator": peer_username,
+            "responder": username,
+            "client_public_key": client_key_data,
+            "server_public_key": server_public_key_data
+        }
+
+        # Sign our DH response using our RSA identity.
+        old_connection.send({
+            **response_data,
+            "signature": base64.b64encode(
+                sign(own_private_key, response_data)
+            ).decode("ascii")
+        })
+
+        # Derive the new shared secret.
+        client_dh_public_key = deserialize_dh_public_key(client_key_data)
+
+        shared_secret = derive_shared_secret(
+            private_key,
+            client_dh_public_key
+        )
+
+        mac_key = derive_mac_key(shared_secret)
+
+        # Verify the initiator's new-secret confirmation.
+        confirmation = wait_for_migration_message(
+            migration_inbox,
+            "MIGRATION_DH_CONFIRM",
+            migration_id
+        )
+
+        if confirmation.get("convo_id") != session_id:
+            raise ValueError("Migration conversation mismatch")
+
+        confirmation_data = {
+            "role": "initiator",
+            **response_data
+        }
+
+        initiator_tag = base64.b64decode(
+            confirmation.get("confirmation", ""),
+            validate=True
+        )
+
+        if not verify_hmac(
+            mac_key,
+            confirmation_data,
+            initiator_tag
+        ):
+            raise ValueError("Migration DH confirmation failed")
+
+        # Confirm possession of the new shared secret.
+        responder_confirmation_data = {
+            "role": "responder",
+            **response_data
+        }
+
+        old_connection.send({
+            "type": "MIGRATION_DH_ACK",
+            "migration_id": migration_id,
+            "convo_id": session_id,
+            "confirmation": base64.b64encode(
+                generate_hmac(mac_key, responder_confirmation_data)
+            ).decode("ascii")
+        })
+
+        # Install the new keys on the replacement connection.
+        new_connection.establish_session(
+            shared_secret,
+            mac_key,
+            session_id
+        )
+
+        # Wait for proof that the initiator also installed the new keys.
+        channel_confirmation = new_connection.receive()
+
+        if (
+            channel_confirmation.get("type") != "MIGRATION_CHANNEL_CONFIRM"
+            or channel_confirmation.get("migration_id") != migration_id
+            or channel_confirmation.get("role") != "initiator"
+        ):
+            raise ValueError("Replacement connection confirmation failed")
+
+        new_connection.send({
+            "type": "MIGRATION_CHANNEL_ACK",
+            "migration_id": migration_id,
+            "role": "responder"
+        })
+
+        return new_connection
+
+    except Exception:
+        peer_socket.close()
         raise
 
 def input_thread(connection, username, server_public_key):
@@ -1141,28 +1617,45 @@ def input_thread(connection, username, server_public_key):
         with connection_lock:
             connection_state["connection"].close()
 
-def output_thread(connection): #sorts the incoming messages to the other protocols so nothing gets missed / backed up
-    while not connection.closed:
+def output_thread(connection):
+    while True:
         try:
             message = connection.receive()
-            if message.get("type") == "USER_DISCOVERY_RESULT":
+            message_type = message.get("type")
+
+            if message_type in (
+                "MIGRATE_SERVER_CHALLENGE",
+                "MIGRATE_SERVER_FAILURE",
+                "MIGRATION_DH_RESPONSE",
+                "MIGRATION_DH_ACK"
+            ):
+                migration_messages.put(message)
+
+            elif message_type == "USER_DISCOVERY_RESULT":
                 discovery_responses.put(message)
-            elif message.get("type") == "INCOMING_SESSION_REQUEST":
+
+            elif message_type == "INCOMING_SESSION_REQUEST":
                 incoming_requests.put(message)
                 print(f"\n[*] {message.get('username')} wants to " f"start a conversation.")
                 print("[*] Use /accept or /reject to respond to the next request.")
-            elif message.get("type") == "SESSION_START":
-                session_starts.put(message)
-            elif message.get("type") == "SESSION_REQUEST_RESULT":
+
+            elif message_type == "SESSION_REQUEST_RESULT":
                 session_results.put(message)
-            elif message.get("type") in ("CHAT_ENDED", "END_CHAT_RESULT"):
+
+            elif message_type == "SESSION_START":
+                session_starts.put(message)
+
+            elif message_type == "CHAT_MESSAGE":
+                peer_messages.put(message)
+
+            elif message_type == "CHAT_ENDED":
                 chat_end_responses.put(message)
 
             else:
-                print(f"\n[Server] {message}")
+                print(f"[Server] {message}")
 
-        except ConnectionError:
-            print("\n[!] Disconnected from server")
+        except Exception:
+            break
 
 discovery_responses = queue.Queue()
 incoming_requests = queue.Queue()
@@ -1170,6 +1663,7 @@ session_results = queue.Queue()
 session_starts = queue.Queue()
 peer_messages = queue.Queue()
 chat_end_responses = queue.Queue()
+migration_messages = queue.Queue()
 
 
 
@@ -1198,7 +1692,7 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
     try:
-        terminal_private_key, terminal_public_key = load_terminal_keys()
+        terminal_private_key, terminal_public_key, terminal_number= load_terminal_keys()
         sock.connect((HOST, PORT))
         connection = SecureConnection(sock)
 
@@ -1219,6 +1713,10 @@ def main():
 
         #setup session key
         perform_client_handshake(connection, server_public_key)
+
+        if terminal_number == 1:
+            connection.peer_listen_port = ALICE_PEER_PORT
+            print(f"[*] Alice will use peer port {ALICE_PEER_PORT}")
 
         print("/quit to disconnect")
         print("/users to get a list of active users")

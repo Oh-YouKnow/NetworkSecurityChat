@@ -6,6 +6,9 @@ import os
 import uuid
 import secrets
 import base64
+import queue
+import time
+import select
 
 
 from protocol import SecureConnection
@@ -43,6 +46,14 @@ active_sessions = {}
 
 connections_lock = threading.Lock()
 all_connections = set()
+
+migration_inboxes = {}
+migration_inboxes_lock = threading.Lock()
+
+pending_migrations = {}
+
+pending_connections = {}
+pending_connections_lock = threading.Lock()
 
 
 def load_users():
@@ -647,229 +658,325 @@ def end_chat(connection, request):
 
     print(f"[-] Chat ended: {convo_id}")
 
-def migrate_server(connection, request, address):
-    username = request.get("username")
-    request_id = request.get("request_id")
-    old_session_id = request.get("old_session_id")
+def wait_for_client_migration_message(inbox, expected_type, migration_id, timeout=30):
+    deadline = time.monotonic() + timeout
 
-    if not isinstance(username, str) or not isinstance(request_id, str):
-        raise ValueError("Invalid migration request")
+    while True:
+        remaining = deadline - time.monotonic()
 
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {expected_type}")
+
+        try:
+            message = inbox.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(f"Timed out waiting for {expected_type}")
+
+        if message.get("migration_id") != migration_id:
+            continue
+
+        if message.get("type") != expected_type:
+            raise ValueError(
+                f"Expected {expected_type}, received {message.get('type')}"
+            )
+
+        return message
+
+def migrate_server(connection, request, address, username):
     username_key = username.casefold()
+    new_port = request.get("new_port")
+    old_session_id = connection.session_id
+    new_connection = None
 
-    # Find the existing authenticated connection.
-    old_connection = active_clients.get(username_key)
-    user_id = authenticated_users.get(old_connection)
+    try:
+        if not isinstance(new_port, int) or not (1 <= new_port <= 65535):
+            raise ValueError("INVALID_NEW_PORT")
 
-    if (
-        old_connection is None
-        or user_id is None
-        or old_connection.session_key is None
-        or old_connection.session_id != old_session_id
-    ):
-        raise ValueError("No matching authenticated connection")
+        new_address = (address[0], new_port)
 
-    user = users.get(username_key)
+        # Confirm that the old connection is still authenticated.
+        with users_lock:
+            if active_clients.get(username_key) is not connection:
+                raise ValueError("OLD_CONNECTION_NOT_ACTIVE")
 
-    if user is None:
-        raise ValueError("User does not exist")
+            user_id = authenticated_users.get(connection)
 
-    public_key = deserialize_public_key(user["public_key"])
+            if user_id is None:
+                raise ValueError("AUTHENTICATED_USER_NOT_FOUND")
 
-    # Send the migration challenge.
-    nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        # Find the new silent connection.
+        deadline = time.monotonic() + 5.0
 
-    connection.send({
-        "type": "MIGRATE_SERVER_CHALLENGE",
-        "request_id": request_id,
-        "nonce": nonce
-    })
+        while time.monotonic() < deadline:
+            with pending_connections_lock:
+                new_connection = pending_connections.pop(
+                    new_address, None
+                )
 
-    # Receive the client's proof.
-    proof = connection.receive()
+            if new_connection is not None:
+                break
 
-    if (
-        proof.get("type") != "MIGRATE_SERVER_PROOF"
-        or proof.get("request_id") != request_id
-    ):
-        raise ValueError("Invalid migration proof")
+            time.sleep(0.05)
 
-    signature = base64.b64decode(proof["signature"], validate=True)
+        if new_connection is None:
+            raise ValueError("NEW_CONNECTION_NOT_FOUND")
 
-    challenge_data = {
-        "type": "MIGRATE_SERVER_PROOF",
-        "username": username,
-        "request_id": request_id,
-        "old_session_id": old_session_id,
-        "nonce": nonce
-    }
+        # Challenge the client over the existing secure connection.
+        connection.send({
+            "type": "MIGRATE_SERVER_CHALLENGE",
+            "old_session_id": old_session_id
+        })
 
-    if not verify(public_key, challenge_data, signature):
-        raise ValueError("Invalid migration signature")
+        # Receive the client's DH public key.
+        dh_init = connection.receive()
 
-    # Establish a fresh client-server DH session.
-    perform_server_handshake(connection)
+        if dh_init.get("type") != "MIGRATION_DH_INIT":
+            raise ValueError("INVALID_MIGRATION_DH_INIT")
 
-    # Ensure the original connection hasn't changed.
-    if active_clients.get(username_key) is not old_connection:
-        raise ValueError("Original connection changed during migration")
+        if dh_init.get("old_session_id") != old_session_id:
+            raise ValueError("MIGRATION_SESSION_ID_MISMATCH")
 
-    # Transfer authentication to the new connection.
-    active_clients[username_key] = connection
-    authenticated_users[connection] = user_id
-    authenticated_users.pop(old_connection, None)
-    active_addresses[username_key] = address[0]
+        client_dh_public_key = deserialize_dh_public_key(
+            dh_init["client_public_key"]
+        )
 
-    for pending in pending_session_requests.values():
-        if pending["requester"] is old_connection:
-            pending["requester"] = connection
+        # Generate the server's DH key pair.
+        server_dh_private_key, server_dh_public_key = generate_dh_key_pair()
+        serialized_server_public_key = serialize_dh_public_key(
+            server_dh_public_key
+        )
 
-        if pending["recipient"] is old_connection:
-            pending["recipient"] = connection
+        # Generate the new session ID.
+        new_session_id = str(uuid.uuid4())
 
-    # Update active conversations.
-    for session in active_sessions.values():
-        for session_username, session_connection in session["connections"].items():
-            if session_connection is old_connection:
-                session["connections"][session_username] = connection
+        # Send the server's DH public key over the old secure connection.
+        connection.send({
+            "type": "MIGRATION_DH_RESPONSE",
+            "old_session_id": old_session_id,
+            "client_public_key": dh_init["client_public_key"],
+            "server_public_key": serialized_server_public_key,
+            "new_session_id": new_session_id
+        })
 
-    # Close the old connection.
-    old_connection.close()
+        # Derive the same new session keys as the client.
+        shared_secret = derive_shared_secret(
+            server_dh_private_key,
+            client_dh_public_key
+        )
 
-    # Confirm migration.
-    send_result(
-        connection,
-        "MIGRATE_SERVER_RESULT",
-        "SUCCESS",
-        request_id,
-        username=username
-    )
+        mac_key = derive_mac_key(shared_secret)
 
-    print(f"[+] {username} migrated server connection to {address[0]}")
+        # Install the new session on the new connection.
+        new_connection.establish_session(
+            shared_secret,
+            mac_key,
+            new_session_id
+        )
 
-    return username
+        # Wait for the client to confirm the new secure connection.
+        channel_confirmation = new_connection.receive()
+
+        if channel_confirmation.get("type") != "MIGRATION_CHANNEL_CONFIRM":
+            raise ValueError("NEW_CHANNEL_CONFIRMATION_FAILED")
+
+        new_connection.send({
+            "type": "MIGRATION_CHANNEL_ACK"
+        })
+
+        # Transfer the authenticated user's state to the new connection.
+        with users_lock:
+            if active_clients.get(username_key) is not connection:
+                raise ValueError("OLD_CONNECTION_NO_LONGER_ACTIVE")
+
+            active_clients[username_key] = new_connection
+
+            authenticated_users.pop(connection, None)
+            authenticated_users[new_connection] = user_id
+
+            active_addresses[username_key] = new_address[0]
+
+            for session in active_sessions.values():
+                if username_key in session["users"]:
+                    session["connections"][username_key] = new_connection
+
+            for pending in pending_session_requests.values():
+                if pending.get("requester") is connection:
+                    pending["requester"] = new_connection
+                if pending.get("recipient") is connection:
+                    pending["recipient"] = new_connection
+
+        # The new connection is already secure, so send the result normally.
+        new_connection.send({
+            "type": "MIGRATE_SERVER_RESULT",
+            "status": "SUCCESS"
+        })
+
+        print(f"[*] {username} migrated to a new server connection.")
+
+        # Close the old connection after the new one is active.
+        connection.close()
+        return new_connection, new_address
+
+    except Exception as error:
+        print(f"[!] Migration failed for {username}: {error}")
+
+        if new_connection is not None:
+            try:
+                new_connection.close()
+            except Exception:
+                pass
+
+            with connections_lock:
+                all_connections.discard(new_connection)
+
+        try:
+            connection.send({
+                "type": "MIGRATE_SERVER_FAILURE",
+                "reason": str(error)
+            })
+        except Exception:
+            pass
+        return None
 
 def handle_client(connection, address):
     username = None
+    handed_off = False
+    username_key = None
+
     print(f"[+] Connection from {address}")
 
     try:
         request = connection.receive()
         request_type = request.get("type")
-        if request_type == "MIGRATE_SERVER_REQUEST":
-            username = migrate_server(connection, request, address)
+
+        with pending_connections_lock:
+            pending_connections.pop(address, None)
+
+        connection.sock.settimeout(None)
+
+        request_type = request.get("type")
+
+        if request_type == "REGISTRATION_REQUEST":
+            username = register(connection, request, address)
+
+        elif request_type == "AUTH_REQUEST":
+            username = authenticate(connection, request, address)
 
         else:
-            if request_type == "REGISTRATION_REQUEST":
-                username = register(connection, request, address)
-
-            elif request_type == "AUTH_REQUEST":
-                username = authenticate(connection, request, address)
-
-            else:
-                raise ValueError("Unknown request type")
-
-            if username is None:
-                return
-
-            perform_server_handshake(connection)
+            raise ValueError("Unknown request type")
 
         if username is None:
             return
 
+        username_key = username.casefold()
+
+        perform_server_handshake(connection)
+
         while True:
             message = connection.receive()
-            print(f"[DEBUG] Server received message: {message.get('type')}")
+            message_type = message.get("type", "")
 
-            if message.get("type") == "USER_DISCOVERY_REQUEST":
+            if message_type == "MIGRATE_SERVER_REQUEST":
+                result = migrate_server(connection, message, address, username)
+
+                if result is not None:
+                    connection, address = result
+
+            elif message_type == "USER_DISCOVERY_REQUEST":
                 user_discovery(connection, message)
 
-            elif message.get("type") == "SESSION_REQUEST":
+            elif message_type == "SESSION_REQUEST":
                 session_request(connection, message)
 
-            elif message.get("type") == "SESSION_REQUEST_RESPONSE":
+            elif message_type == "SESSION_REQUEST_RESPONSE":
                 session_request_response(connection, message)
 
-            elif message.get("type") == "END_CHAT_REQUEST":
+            elif message_type == "END_CHAT_REQUEST":
                 end_chat(connection, message)
 
-            elif message.get("type") == "DISCONNECT":
-                break
-
-    except (ConnectionError, ValueError) as error:
-        print(f"[-] {address}: {error}")
+            else:
+                print(f"[!] Unknown message type: {message_type}")
 
     except Exception as error:
         print(f"[!] Error with {address}: {error}")
 
     finally:
-        if username is not None:
-            username_key = username.casefold()
+        if not handed_off:
+            if username_key:
+                with users_lock:
+                    if active_clients.get(username_key) is connection:
+                        active_clients.pop(username_key, None)
+                        active_addresses.pop(username_key, None)
 
-            with users_lock:
-                if active_clients.get(username_key) is connection:
-                    del active_clients[username_key]
-                    active_addresses.pop(username_key, None)
-                authenticated_users.pop(connection, None)
+                    authenticated_users.pop(connection, None)
 
-        with connections_lock:
-            all_connections.discard(connection)
+            with connections_lock:
+                all_connections.discard(connection)
 
-        connection.close()
+            connection.close()
+
         print(f"[-] Disconnected: {address}")
 
 def start_server():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.settimeout(1.0)
+    server.bind((HOST, PORT))
+    server.listen(50)
+
+    print(f"[*] Server listening on {HOST}:{PORT}")
 
     try:
-        server.bind((HOST, PORT))
-        server.listen(50)
-
-        print(f"[+] Server listening on {HOST}:{PORT}")
-        print(f"[+] Loaded {len(users)} registered users")
-
         while True:
             try:
-                sock, address = server.accept()
+                raw_connection, address = server.accept()
             except socket.timeout:
                 continue
 
-            connection = SecureConnection(sock)
+            connection = SecureConnection(raw_connection)
+
+            with pending_connections_lock:
+                pending_connections[address] = connection
 
             with connections_lock:
                 all_connections.add(connection)
 
-            threading.Thread(
-                target=handle_client,
-                args=(connection, address),
-                daemon=True
-            ).start()
+            # Check whether this is a normal connection sending an initial
+            # registration/login message, or a silent migration connection.
+            readable, _, _ = select.select(
+                [raw_connection], [], [], 0.5
+            )
+
+            with pending_connections_lock:
+                still_pending = (
+                    pending_connections.get(address) is connection
+                )
+
+                if readable and still_pending:
+                    pending_connections.pop(address, None)
+
+            if readable and still_pending:
+                threading.Thread(
+                    target=handle_client,
+                    args=(connection, address),
+                    daemon=True
+                ).start()
 
     except KeyboardInterrupt:
-        print("\n[!] Shutting down server...")
+        print("\n[*] Shutting down server...")
 
     finally:
-        # Stop accepting new connections.
         server.close()
 
-        # Close every connected client, including unauthenticated clients.
         with connections_lock:
             connections_to_close = list(all_connections)
             all_connections.clear()
 
         for connection in connections_to_close:
-            connection.close()
-
-        with users_lock:
-            active_clients.clear()
-            active_addresses.clear()
-            authenticated_users.clear()
-            users_in_sessions.clear()
-
-        print("[!] Server shut down.")
-
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     start_server()
